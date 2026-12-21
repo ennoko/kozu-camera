@@ -1,0 +1,260 @@
+// 仕組み:主役の位置・大きさとスマホの傾きから、次にやることを1つだけ決める。
+// 座標はすべてカメラ映像に対する割合(0〜1、yは下向き)。画面や端末に依存しない純粋な関数にしてある。
+import { SCENES, COMPOSITIONS, TEXT, MISSING_TEXT } from './data.js';
+
+export const sceneById = (id) => SCENES.find((s) => s.id === id) || SCENES[0];
+
+const THIRDS = [1 / 3, 2 / 3];
+
+function word(key, big) {
+  const t = TEXT[key];
+  return Array.isArray(t) ? t[big ? 1 : 0] : t;
+}
+
+// 主役を (dx, dy) だけ画面の中で動かしたいとき、スマホを動かす向きを1つ選ぶ
+function moveInstr(dx, dy, kind = 'move') {
+  const big = Math.max(Math.abs(dx), Math.abs(dy)) > 0.2;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    // 主役を右へ動かしたい → スマホを左へ
+    const dir = dx > 0 ? 'left' : 'right';
+    return { key: dir, text: word(dir, big), arrow: { type: 'move', dir } };
+  }
+  // 主役を下へ動かしたい → スマホを上へ(上に向ける)
+  const dir = dy > 0 ? 'up' : 'down';
+  const key = kind === 'aim' ? (dir === 'up' ? 'aimUp' : 'aimDown') : dir;
+  return { key, text: word(key, big), arrow: { type: 'move', dir } };
+}
+
+function zoomInstr(dir, big) {
+  const key = dir === 'in' ? 'closer' : 'back';
+  return { key, text: word(key, big), arrow: { type: 'zoom', dir } };
+}
+
+// --- 個々の判定。合っていれば null、ずれていれば指示を返す ---
+
+function checkLevel(tilt, thr) {
+  if (!tilt || thr == null) return null;
+  if (Math.abs(tilt.roll) <= thr) return null;
+  // roll>0 は時計回りに傾いている → 反時計回りに戻す
+  return {
+    key: 'rotate', text: word('rotate'),
+    arrow: { type: 'rotate', dir: tilt.roll > 0 ? 'ccw' : 'cw' },
+    err: Math.abs(tilt.roll),
+  };
+}
+
+function checkVertical(tilt, thr) {
+  if (!tilt || thr == null || tilt.elev == null) return null;
+  if (Math.abs(tilt.elev) <= thr) return null;
+  // elev>0 はカメラが上を向いている → 下に向ける
+  const dir = tilt.elev > 0 ? 'down' : 'up';
+  return { key: 'upright', text: word('upright'), arrow: { type: 'tilt', dir }, err: Math.abs(tilt.elev) };
+}
+
+function checkEdges(box, m = 0.012) {
+  if (!box) return null;
+  const L = box.x < m, R = box.x + box.w > 1 - m, T = box.y < m, B = box.y + box.h > 1 - m;
+  if ((L && R) || (T && B)) return zoomInstr('out', false);
+  if (L) return moveInstr(0.1, 0);
+  if (R) return moveInstr(-0.1, 0);
+  if (T) return moveInstr(0, 0.1);
+  if (B) return moveInstr(0, -0.1);
+  return null;
+}
+
+function checkPoint(focus, target, tol) {
+  const dx = target.x - focus.x, dy = target.y - focus.y;
+  if (Math.abs(dx) <= tol && Math.abs(dy) <= tol) return null;
+  // 片方の軸だけずれているときは、その軸だけで指示する
+  const ix = Math.abs(dx) > tol ? dx : 0, iy = Math.abs(dy) > tol ? dy : 0;
+  return { ...moveInstr(ix, iy), err: Math.hypot(dx, dy) };
+}
+
+// 一番近い三分割の交点。前回の交点はよほど近い別の点がなければ使い続ける(ちらつき防止)
+function nearestThird(focus, memo, rows) {
+  const pts = [];
+  for (const y of rows) for (const x of THIRDS) pts.push({ x, y });
+  const d = (p) => Math.hypot(p.x - focus.x, p.y - focus.y);
+  let best = pts.reduce((a, b) => (d(b) < d(a) ? b : a));
+  if (memo.third) {
+    const prev = pts.find((p) => p.x === memo.third.x && p.y === memo.third.y);
+    if (prev && d(prev) - d(best) < 0.12) best = prev;
+  }
+  memo.third = best;
+  return best;
+}
+
+function nearestLine(y, targets, memo) {
+  let best = targets.reduce((a, b) => (Math.abs(b - y) < Math.abs(a - y) ? b : a));
+  if (memo.line != null && targets.includes(memo.line) && Math.abs(memo.line - y) - Math.abs(best - y) < 0.12) best = memo.line;
+  memo.line = best;
+  return best;
+}
+
+// 目標の枠:主役の枠(顔があれば顔)を、注目点が目標点に来るように平行移動したもの
+function targetFrame(subject, pt) {
+  const ref = subject.head || subject.box;
+  const offX = subject.focus.x - (ref.x + ref.w / 2), offY = subject.focus.y - (ref.y + ref.h / 2);
+  return { type: 'point', x: pt.x, y: pt.y, w: ref.w, h: ref.h, cx: pt.x - offX, cy: pt.y - offY };
+}
+
+// --- 構図ごとの判定 ---
+
+function evalSubjectComp(compId, scene, subject, tol, memo) {
+  const head = subject.head;
+  switch (compId) {
+    case 'sanbun': {
+      // 顔があるときは上の交点に置く
+      const rows = head ? [1 / 3] : THIRDS;
+      const pt = nearestThird(subject.focus, memo, rows);
+      const target = targetFrame(subject, pt);
+      // 交点に置くと枠が画面からはみ出すほど大きいときは、先に離れてもらう(左右の往復を防ぐ)
+      const b = subject.box, mx = pt.x - subject.focus.x, my = pt.y - subject.focus.y;
+      const over = Math.max(-(b.x + mx), b.x + b.w + mx - 1, -(b.y + my), b.y + b.h + my - 1);
+      const fits = b.w < 0.95 && b.h < 0.95;
+      // 体が画面からはみ出してよい人の写真では見ない(猫・物だけ)
+      if (scene.always.includes('hashi') && over > 0.02) return { instr: { ...zoomInstr('out', !fits), first: true }, target };
+      return { instr: checkPoint(subject.focus, pt, tol), target };
+    }
+    case 'hinomaru': {
+      const pt = { x: 0.5, y: 0.5 };
+      const c = { x: subject.box.x + subject.box.w / 2, y: subject.box.y + subject.box.h / 2 };
+      const target = { type: 'point', x: 0.5, y: 0.5, w: Math.max(subject.box.w, 0.5), h: Math.max(subject.box.h, 0.5), cx: 0.5, cy: 0.5 };
+      const big = Math.max(subject.box.w, subject.box.h);
+      if (big < 0.35) return { instr: zoomInstr('in', big < 0.2), target };
+      return { instr: checkPoint(c, pt, tol), target };
+    }
+    case 'yori': {
+      const ref = scene.subject === 'person' && head ? head : subject.box;
+      const size = scene.subject === 'person' && head ? ref.h : Math.max(ref.w, ref.h);
+      const want = scene.subject === 'person' && head ? 0.3 : 0.6;
+      const tooBig = scene.subject === 'person' && head ? 0.65 : 0.97;
+      const pt = { x: 0.5, y: head ? 0.42 : 0.5 };
+      const target = { type: 'point', x: pt.x, y: pt.y, w: ref.w * Math.max(1, want / size), h: ref.h * Math.max(1, want / size), cx: pt.x, cy: pt.y };
+      const slack = memo.matched ? 0.06 : 0;
+      if (size < want - slack) return { instr: zoomInstr('in', size < want * 0.5), target };
+      if (size > tooBig + slack) return { instr: zoomInstr('out', false), target };
+      return { instr: checkPoint(subject.focus, pt, tol * 2.5), target };
+    }
+    case 'zujou': {
+      if (!head) return evalSubjectComp('sanbun', scene, subject, tol, memo);
+      if (head.h < 0.05) return { instr: zoomInstr('in', true), target: null };
+      const top = Math.max(0, head.y - head.h * 0.35); // 髪の分
+      const lo = memo.matched ? 0.04 : 0.06, hi = memo.matched ? 0.2 : 0.16;
+      const want = 0.1;
+      const target = { type: 'point', x: subject.focus.x, y: subject.focus.y + (want - top), w: head.w, h: head.h, cx: subject.focus.x, cy: subject.focus.y + (want - top) };
+      if (top < lo) return { instr: { ...moveInstr(0, want - top, 'aim'), err: want - top }, target };
+      if (top > hi) return { instr: { ...moveInstr(0, want - top, 'aim'), err: top - want }, target };
+      return { instr: null, target };
+    }
+    case 'hashi':
+      return { instr: checkEdges(subject.box), target: null };
+    default:
+      return { instr: null, target: null };
+  }
+}
+
+/**
+ * 次の指示を1つ決める。
+ * @param {object} s
+ *   s.sceneId, s.compId
+ *   s.subject  {box, focus, head?} | null
+ *   s.horizon  {y, conf} | null
+ *   s.tilt     {roll, elev} | null  (度)
+ *   s.memo     判定の間で持ち越す小さな記憶(交点のちらつき防止、合っている状態)
+ */
+export function evaluate(s) {
+  const scene = sceneById(s.sceneId);
+  const compId = scene.comps.includes(s.compId) ? s.compId : scene.comps[0];
+  const memo = s.memo || {};
+  const tol = memo.matched ? 0.075 : 0.05;
+  const loose = memo.matched ? 1.7 : 1;
+  const out = (instr, target, extra = {}) => ({ ok: !instr, instr: instr || { key: 'ok', text: TEXT.ok, arrow: null }, target, compId, ...extra });
+
+  // 1. 傾き(風景・建物・スナップ。水平・垂直を選んだときはどの場面でも)
+  const levelThr = scene.level ?? (compId === 'suihei' ? 2 : null);
+  const tiltKnown = s.tilt && s.tilt.roll != null;
+  // 傾きが測れないのに「合った」と出さない
+  const needTilt = levelThr != null && (scene.subject === 'none' || compId === 'suihei' ||
+    (scene.subject === 'horizon' && !(s.horizon && s.horizon.conf >= 0.5)) || (scene.subject === 'snap' && !s.subject));
+  if (needTilt && !tiltKnown) {
+    const text = s.tilt ? TEXT.upright[0] : TEXT.noTilt;
+    return { ok: false, instr: { key: 'noTilt', text, arrow: null }, target: null, compId, missing: true };
+  }
+  const lv = checkLevel(s.tilt, levelThr == null ? null : levelThr * loose);
+  if (lv) return out(lv, null);
+  if (scene.vertical) {
+    const vt = checkVertical(s.tilt, scene.vertical * loose);
+    if (vt) return out(vt, null);
+  }
+
+  // 2. 地平線を使う場面
+  if (scene.subject === 'horizon') {
+    if (compId === 'suihei' || !s.horizon || s.horizon.conf < 0.5) return out(null, null, { noHorizon: compId !== 'suihei' && !s.horizon });
+    const ty = nearestLine(s.horizon.y, scene.horizonTargets, memo);
+    const dy = ty - s.horizon.y;
+    const target = { type: 'line', y: ty };
+    if (Math.abs(dy) <= tol) return out(null, target);
+    return out({ ...moveInstr(0, dy, 'aim'), err: Math.abs(dy) }, target);
+  }
+  if (scene.subject === 'none') return out(null, null);
+
+  // 3. 主役を使う場面
+  if (!s.subject) {
+    if (scene.subject === 'snap') return out(null, null); // 主役がなくても水平がそろえば撮れる
+    return { ok: false, instr: { key: 'missing', text: MISSING_TEXT[scene.subject], arrow: null }, target: null, compId, missing: true };
+  }
+  // 構図の目標は常に見せる。端で切れているなど先に直すことがあれば、指示はそちらを出す
+  const r = evalSubjectComp(compId, scene, s.subject, tol, memo);
+  if (r.instr?.first) return out(r.instr, r.target);
+  for (const a of scene.always) {
+    if (a === compId) continue;
+    const pre = evalSubjectComp(a, scene, s.subject, tol, memo);
+    if (pre.instr) return out(pre.instr, r.target);
+  }
+  return out(r.instr, r.target);
+}
+
+/**
+ * 表示を落ち着かせる。指示は少しの間固定し、合った状態は少し続いてから出す。
+ */
+export class Stabilizer {
+  constructor({ holdMs = 700, switchMs = 350, matchMs = 250, unmatchMs = 400 } = {}) {
+    Object.assign(this, { holdMs, switchMs, matchMs, unmatchMs });
+    this.shown = null; this.shownAt = 0;
+    this.cand = null; this.candAt = 0;
+    this.matched = false; this.okSince = null; this.ngSince = null;
+  }
+  reset() { this.shown = null; this.cand = null; this.matched = false; this.okSince = this.ngSince = null; }
+  update(res, now) {
+    let justMatched = false;
+    if (res.ok) {
+      this.ngSince = null;
+      if (this.okSince == null) this.okSince = now;
+      if (!this.matched && now - this.okSince >= this.matchMs) { this.matched = true; justMatched = true; }
+    } else {
+      this.okSince = null;
+      if (this.ngSince == null) this.ngSince = now;
+      if (this.matched && now - this.ngSince >= this.unmatchMs) this.matched = false;
+    }
+    if (this.matched) {
+      this.shown = res.ok ? res.instr : this.shown; this.cand = null;
+      return { matched: true, justMatched, instr: { key: 'ok', text: TEXT.ok, arrow: null } };
+    }
+    const next = res.ok ? null : res.instr; // 合いかけているときは前の指示を残す
+    if (!next) return { matched: false, justMatched, instr: this.shown };
+    if (!this.shown || this.shown.key === 'ok' || res.missing || this.shown.key === 'missing') {
+      this.shown = next; this.shownAt = now; this.cand = null;
+    } else if (next.key === this.shown.key) {
+      this.shown = next; this.cand = null; // 同じ指示なら文言(少し/大きく)だけ更新
+    } else {
+      if (!this.cand || this.cand.key !== next.key) { this.cand = next; this.candAt = now; }
+      if (now - this.shownAt >= this.holdMs && now - this.candAt >= this.switchMs) {
+        this.shown = next; this.shownAt = now; this.cand = null;
+      }
+    }
+    return { matched: false, justMatched, instr: this.shown };
+  }
+}
+
+export { COMPOSITIONS };

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<!-- 外への通信をすべて止める(判定ライブラリの利用ログの送信も止める) -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: data:; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="構図カメラ">
+<meta name="theme-color" content="#000000">
+<title>構図ガイドカメラ</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<main id="start" class="screen">
+  <div class="start-inner">
+    <img src="icons/icon-192.png" alt="" class="logo" width="96" height="96">
+    <h1>構図ガイドカメラ</h1>
+    <p class="lead">矢印の方へ動かして、<br>緑になったら撮る。</p>
+    <button id="go" class="primary" type="button">はじめる</button>
+    <p class="note">カメラの映像はこのスマホの中だけで判定し、<br>外には送りません。</p>
+    <p id="start-error" class="error" role="alert" hidden></p>
+  </div>
+</main>
+
+<main id="cam" class="screen" hidden>
+  <div id="stage">
+    <video id="v" playsinline muted autoplay></video>
+    <canvas id="ov"></canvas>
+    <div id="flash"></div>
+  </div>
+  <header id="top">
+    <nav id="scenes" aria-label="場面"></nav>
+    <button id="comp" type="button" aria-label="構図を切り替える"></button>
+  </header>
+  <div id="instr" aria-live="polite"></div>
+  <footer id="bottom">
+    <button id="thumb" type="button" aria-label="撮った写真"></button>
+    <button id="shutter" type="button" aria-label="撮る"><span></span></button>
+    <button id="sound" type="button" aria-label="音" aria-pressed="true">🔔</button>
+  </footer>
+</main>
+
+<div id="preview" hidden>
+  <img id="preview-img" alt="撮った写真">
+  <p id="preview-count" class="hint"></p>
+  <p class="hint">写真を長押ししても保存できます</p>
+  <div class="row">
+    <button id="prev" type="button" aria-label="前の写真">◀</button>
+    <button id="close" type="button">閉じる</button>
+    <button id="save" class="primary" type="button">保存・共有</button>
+    <button id="next" type="button" aria-label="次の写真">▶</button>
+  </div>
+</div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
