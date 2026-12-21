@@ -155,7 +155,7 @@ let hCanvas = null;
  * 空と地面の境目を探す。行ごとの明るさと青さの平均が、上と下で一番大きく変わる行を境目とする。
  * 返り値 {y, conf} (y は映像の上からの割合、conf は 0〜1 の確からしさ)
  */
-export function findHorizon(video) {
+export function findHorizon(video, box = null) {
   const vw = video.videoWidth, vh = video.videoHeight;
   if (!vw || !vh) return null;
   const w = HC.w, h = Math.round(HC.w * vh / vw);
@@ -163,7 +163,38 @@ export function findHorizon(video) {
   hCanvas.width = w; hCanvas.height = h;
   const ctx = hCanvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(video, 0, 0, w, h);
-  return horizonFromPixels(ctx.getImageData(0, 0, w, h).data, w, h);
+  const px = ctx.getImageData(0, 0, w, h).data;
+  return { ...horizonFromPixels(px, w, h), light: lightFromPixels(px, w, h, box) };
+}
+
+/**
+ * 明るさを見る。画面全体が暗い → dark、主役が周りよりずっと暗く背景が明るい → backlit
+ */
+export function lightFromPixels(px, w, h, box) {
+  const lum = (i) => 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+  let all = 0;
+  for (let i = 0; i < w * h; i++) all += lum(i * 4);
+  all /= w * h;
+  let backlit = false;
+  if (box) {
+    const x0 = Math.max(0, Math.floor(box.x * w)), x1 = Math.min(w, Math.ceil((box.x + box.w) * w));
+    const y0 = Math.max(0, Math.floor(box.y * h)), y1 = Math.min(h, Math.ceil((box.y + box.h) * h));
+    let s = 0, n = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { s += lum((y * w + x) * 4); n++; }
+    // 背景が白くとんでいて、主役がそれよりずっと暗いときだけ逆光とする(黒い猫や暗い服でまちがえない)
+    let clip = 0;
+    for (let i = 0; i < w * h; i++) if (lum(i * 4) >= 245) clip++;
+    if (n > 4) backlit = clip / (w * h) > 0.15 && s / n < all * 0.5;
+  }
+  // 空らしさ:上から3割が明るく、むらが少なく、青みか白っぽい
+  const th = Math.max(1, Math.floor(h * 0.3));
+  let ts = 0, ts2 = 0, tb = 0;
+  for (let y = 0; y < th; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4, l = lum(i); ts += l; ts2 += l * l; tb += px[i + 2] - px[i];
+  }
+  const tn = th * w, tm = ts / tn, tsd = Math.sqrt(Math.max(0, ts2 / tn - tm * tm));
+  const sky = tm > 120 && tsd < 28 && tb / tn > -5;
+  return { mean: all, dark: all < 40, backlit, sky };
 }
 
 export function horizonFromPixels(px, w, h) {

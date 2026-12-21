@@ -41,6 +41,13 @@ h1 { font-size: 26px; margin: 16px 0 8px; }
 #scenes button { flex: none; padding: 8px 11px; border-radius: 999px; background: rgba(255,255,255,.14);
   font-size: 15px; font-weight: 600; }
 #scenes button[aria-pressed="true"] { background: #fff; color: #000; }
+#top .row2 { display: flex; gap: 8px; }
+#autoshot { padding: 6px 12px; border-radius: 999px; background: rgba(0,0,0,.5); border: 1px solid rgba(255,255,255,.35); font-size: 14px; }
+#autoshot[aria-pressed="true"] { background: var(--green); color: #052e1c; border-color: var(--green); font-weight: 700; }
+#scenes button.guess { box-shadow: inset 0 0 0 2px var(--green); }
+#warn { position: absolute; left: 10px; top: 10px; z-index: 2; padding: 6px 12px; border-radius: 999px; background: rgba(0,0,0,.6);
+  color: #fde047; font-size: 14px; font-weight: 700; pointer-events: none; }
+#preview .fix button { padding: 10px 16px !important; font-size: 15px !important; background: rgba(253,224,71,.15) !important; color: #fde047; }
 #comp { padding: 6px 14px; border-radius: 999px; background: rgba(0,0,0,.5); border: 1px solid rgba(255,255,255,.35);
   font-size: 14px; }
 
@@ -55,6 +62,8 @@ h1 { font-size: 26px; margin: 16px 0 8px; }
 #thumb { justify-self: start; width: 54px; height: 54px; border-radius: 10px; background: #222 center/cover no-repeat;
   border: 2px solid rgba(255,255,255,.6); }
 #thumb:not(.has) { visibility: hidden; }
+#thumb.pop { animation: pop .35s ease-out; }
+@keyframes pop { 0% { transform: scale(1.5); } 100% { transform: scale(1); } }
 #shutter { width: 78px; height: 78px; border-radius: 50%; border: 5px solid #fff; display: grid; place-items: center;
   transition: border-color .2s; }
 #shutter span { width: 62px; height: 62px; border-radius: 50%; background: #fff; transition: background .2s, transform .1s; }

@@ -94,7 +94,9 @@ export function drawOverlay(ctx, W, H, v, t) {
     // 境目で行ったり来たりしないよう、前に出した側を少し優先する
     if (fy < 0.45) arrowSide = 'low'; else if (fy > 0.55) arrowSide = 'high';
     const cx = W / 2, cy = move && (v.subject || v.target?.type === 'point') ? H * (arrowSide === 'low' ? 0.72 : 0.28) : H / 2;
-    const len = S * 0.24, head = S * 0.09, shaft = S * 0.045;
+    // 目標に近いほど矢印を小さくする(「あと少し」が見て分かる)
+    const near = v.err != null ? Math.max(0.5, Math.min(1, v.err / 0.18)) : 1;
+    const len = S * 0.24 * near, head = S * 0.09 * near, shaft = S * 0.045 * near;
     const bob = pulse * S * 0.025;
     ctx.save(); ctx.translate(cx, cy);
     if (a.type === 'move' || a.type === 'tilt') {

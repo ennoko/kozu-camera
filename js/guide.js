@@ -1,6 +1,6 @@
 // 仕組み:主役の位置・大きさとスマホの傾きから、次にやることを1つだけ決める。
 // 座標はすべてカメラ映像に対する割合(0〜1、yは下向き)。画面や端末に依存しない純粋な関数にしてある。
-import { SCENES, COMPOSITIONS, TEXT, MISSING_TEXT } from './data.js';
+import { SCENES, COMPOSITIONS, TEXT, MISSING_TEXT, OBJECT_EXCLUDE } from './data.js';
 
 export const sceneById = (id) => SCENES.find((s) => s.id === id) || SCENES[0];
 
@@ -215,6 +215,21 @@ export function evaluate(s) {
   return out(r.instr, r.target);
 }
 
+/** 構図が合っていても、ブレそうなときは合図を出さない(撮る前の品質チェック) */
+export function withQuality(res, q) {
+  if (!res.ok || !q) return res;
+  if (q.shake) return { ...res, ok: false, instr: { key: 'steady', text: TEXT.steady, arrow: null } };
+  return res;
+}
+
+/** 明るさの注意(合図は止めず、小さく知らせるだけ) */
+export function lightWarning(q) {
+  if (!q) return null;
+  if (q.dark) return TEXT.dark;
+  if (q.backlit) return TEXT.backlit;
+  return null;
+}
+
 /**
  * 表示を落ち着かせる。指示は少しの間固定し、合った状態は少し続いてから出す。
  */
@@ -242,7 +257,11 @@ export class Stabilizer {
       return { matched: true, justMatched, instr: { key: 'ok', text: TEXT.ok, arrow: null } };
     }
     const next = res.ok ? null : res.instr; // 合いかけているときは前の指示を残す
-    if (!next) return { matched: false, justMatched, instr: this.shown };
+    if (!next) {
+      // 「画面に入れて」などの案内は、合ったら残さない
+      if (this.shown && (this.shown.key === 'missing' || this.shown.key === 'noTilt')) this.shown = null;
+      return { matched: false, justMatched, instr: this.shown };
+    }
     if (!this.shown || this.shown.key === 'ok' || res.missing || this.shown.key === 'missing') {
       this.shown = next; this.shownAt = now; this.cand = null;
     } else if (next.key === this.shown.key) {
@@ -258,3 +277,41 @@ export class Stabilizer {
 }
 
 export { COMPOSITIONS };
+
+/**
+ * おまかせ:写っているものから場面を選ぶ(軽い判定の結果だけで決める)。
+ * current は今の場面。今の場面を続ける条件は少し緩くして、行ったり来たりを防ぐ。
+ * sky は「画面の上の方が空らしい(明るく、むらが少ない)」かどうか。
+ */
+export function guessScene({ objects = [], faces = [], horizon = null, tilt = null, sky = false, current = null }) {
+  const area = (b) => b.w * b.h;
+  const keep = (id, a, b) => (current === id ? a : b);
+  const cat = objects.find((o) => (o.label === 'cat' || o.label === 'dog') && area(o) > keep('cat', 0.008, 0.015));
+  if (cat) return 'cat';
+  const bigFace = faces.find((f) => f.h > keep('person', 0.04, 0.06));
+  const people = objects.filter((o) => o.label === 'person');
+  if (bigFace || people.some((p) => area(p) > keep('person', 0.05, 0.08))) return 'person';
+  if (people.length) return 'snap';
+  const thing = objects.find((o) => !OBJECT_EXCLUDE.has(o.label) && area(o) > keep('object', 0.02, 0.03) && area(o) < 0.9);
+  if (thing) return 'object';
+  const elev = tilt && tilt.elev != null ? tilt.elev : 0;
+  // 空らしさがあるときだけ、空・自然にする(室内の壁と床の境目を地平線とまちがえない)
+  if (sky && elev > 12) return 'sky';
+  if (elev > 12) return 'building';
+  if (sky && horizon && horizon.conf >= 0.8) return elev > 5 ? 'sky' : 'nature';
+  return 'snap';
+}
+
+/** 撮ったあとの切り取り:注目点が目標点に来る、元と同じ縦横比の一番大きな枠(割合)。無理なら null */
+export function cropToTarget(focus, target) {
+  const lim = (f, t) => {
+    if (t == null || f == null) return 1;
+    const a = t > 0 ? f / t : 1, b = t < 1 ? (1 - f) / (1 - t) : 1;
+    return Math.min(a, b);
+  };
+  const c = Math.min(1, lim(focus.x, target.x), lim(focus.y, target.y));
+  if (!(c > 0)) return null;
+  const x = target.x == null ? (1 - c) / 2 : focus.x - target.x * c;
+  const y = target.y == null ? (1 - c) / 2 : focus.y - target.y * c;
+  return { x: Math.max(0, x), y: Math.max(0, y), w: c, h: c };
+}

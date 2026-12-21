@@ -1,6 +1,6 @@
 // 画面の動き:カメラ、判定の回し方、表示。
 import { SCENES, COMPOSITIONS } from './data.js';
-import { evaluate, Stabilizer, sceneById } from './guide.js';
+import { evaluate, Stabilizer, sceneById, guessScene, cropToTarget, withQuality, lightWarning } from './guide.js';
 import { Detector, findSubject, smoothSubject, findHorizon, tiltFromOrientation } from './detector.js';
 import { drawOverlay } from './overlay.js';
 import { setupFeedback, haptic, chime, setSound } from './feedback.js';
@@ -17,7 +17,10 @@ const LOST_MS = 700;        // 主役を見失っても、この間は前の位�
 const VIDEO_BASE = { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 }, aspectRatio: { ideal: 4 / 3 } };
 
 const st = {
-  sceneId: localStorage.getItem('kozu.scene') || 'cat',
+  sceneId: localStorage.getItem('kozu.scene') || 'snap',
+  auto: localStorage.getItem('kozu.auto') !== 'off', // おまかせ(場面を自動で選ぶ)
+  autoCand: null, autoShot: localStorage.getItem('kozu.autoshot') === 'on', matchedAt: 0, autoFired: false,
+  motion: 0, shake: false, light: null, lastRes: null, sceneAt: 0, skyCount: 0, warnCount: 0, warnShown: null, fixing: false,
   compId: null,
   detector: null, ready: false,
   objects: [], faces: [], tObj: 0, tFace: 0, tHeavy: 0,
@@ -60,8 +63,17 @@ async function askMotion() {
   try {
     const DOE = window.DeviceOrientationEvent;
     if (DOE && typeof DOE.requestPermission === 'function') await DOE.requestPermission();
+    const DME = window.DeviceMotionEvent;
+    if (DME && typeof DME.requestPermission === 'function') await DME.requestPermission().catch(() => {});
   } catch (e) { console.warn('傾きセンサーが使えません', e); }
   window.addEventListener('deviceorientation', onOrientation);
+  // 手ブレの見張り:回転の速さ(度/秒)
+  window.addEventListener('devicemotion', (e) => {
+    const r = e.rotationRate; if (!r) return;
+    const m = Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0);
+    st.motion += (m - st.motion) * 0.3;
+    if (st.motion > 20) st.shake = true; else if (st.motion < 10) st.shake = false;
+  });
 }
 
 function screenAngle() {
@@ -141,33 +153,43 @@ video.addEventListener('resize', layout);
 // ---------- 場面と構図 ----------
 function buildScenes() {
   const nav = $('scenes'); nav.innerHTML = '';
-  for (const sc of SCENES) {
+  for (const sc of [{ id: 'auto', name: 'おまかせ' }, ...SCENES]) {
     const b = document.createElement('button');
     b.type = 'button'; b.textContent = sc.name; b.dataset.id = sc.id;
     b.addEventListener('click', () => setScene(sc.id));
     nav.appendChild(b);
   }
-  setScene(st.sceneId);
+  setScene(st.auto ? 'auto' : st.sceneId);
 }
 
 function setScene(id) {
-  const sc = sceneById(id);
-  st.sceneId = sc.id; st.compId = sc.comps[0];
-  localStorage.setItem('kozu.scene', sc.id);
-  for (const b of $('scenes').children) b.setAttribute('aria-pressed', String(b.dataset.id === sc.id));
+  st.auto = id === 'auto';
+  localStorage.setItem('kozu.auto', st.auto ? 'on' : 'off');
+  st.autoCand = null;
+  if (!st.auto) localStorage.setItem('kozu.scene', id);
+  useScene(st.auto ? st.sceneId : id);
   $('scenes').querySelector('[aria-pressed="true"]')?.scrollIntoView({ inline: 'center', block: 'nearest' });
-  resetGuide(); updateCompButton();
 }
 
-function resetGuide() {
-  st.memo = {}; st.stab.reset(); st.subject = null; st.disp = null; st.horizon = null;
-  st.objects = []; st.faces = [];
+// 実際に使う場面を切り替える(おまかせのときは自動で呼ばれる)
+function useScene(id) {
+  const sc = sceneById(id);
+  const changed = st.sceneId !== sc.id;
+  st.sceneId = sc.id; st.compId = sc.comps[0];
+  if (changed) st.sceneAt = performance.now();
+  for (const b of $('scenes').children) {
+    b.setAttribute('aria-pressed', String(st.auto ? b.dataset.id === 'auto' : b.dataset.id === sc.id));
+    b.classList.toggle('guess', st.auto && b.dataset.id === sc.id);
+  }
+  if (changed || !st.auto) { st.memo = {}; st.stab.reset(); st.subject = null; st.disp = null; }
+  if (!st.auto) { st.objects = []; st.faces = []; st.horizon = null; }
+  updateCompButton();
 }
 
 function updateCompButton() {
   const sc = sceneById(st.sceneId);
   const c = COMPOSITIONS[st.compId];
-  $('comp').textContent = `構図:${c.name}` + (sc.comps.length > 1 ? '  ⇆' : '');
+  $('comp').textContent = (st.auto ? `${sc.name}・` : '構図:') + c.name + (sc.comps.length > 1 ? '  ⇆' : '');
   $('comp').disabled = sc.comps.length < 2;
 }
 
@@ -177,6 +199,17 @@ $('comp').addEventListener('click', () => {
   st.compId = sc.comps[(i + 1) % sc.comps.length];
   st.memo = {}; st.stab.reset();
   updateCompButton();
+});
+
+function updateAutoShot() {
+  $('autoshot').setAttribute('aria-pressed', String(st.autoShot));
+  $('autoshot').textContent = st.autoShot ? '自動撮影 入' : '自動撮影 切';
+}
+updateAutoShot();
+$('autoshot').addEventListener('click', () => {
+  st.autoShot = !st.autoShot; st.autoFired = true; // 押した直後には撮らない
+  localStorage.setItem('kozu.autoshot', st.autoShot ? 'on' : 'off');
+  updateAutoShot();
 });
 
 $('sound').setAttribute('aria-pressed', String(st.sound));
@@ -207,19 +240,32 @@ function detect(now) {
   const kind = sc.subject;
   const det = st.detector;
   try {
-    if (['cat', 'object', 'person', 'snap'].includes(kind)) {
-      const objEvery = kind === 'person' ? LIGHT_OBJ_MS * 2 : LIGHT_OBJ_MS;
-      if (now - st.tObj >= objEvery) { st.objects = det.detectObjects(video); st.tObj = now; }
-      if ((kind === 'person' || kind === 'snap') && now - st.tFace >= LIGHT_FACE_MS) { st.faces = det.detectFaces(video); st.tFace = now; }
-      const found = findSubject(kind, st.objects, kind === 'person' || kind === 'snap' ? st.faces : [], st.subject);
-      if (found) { st.subject = smoothSubject(st.subject, found); st.subjectAt = now; }
-      else if (now - st.subjectAt > LOST_MS) st.subject = null;
-    }
-    if (kind === 'horizon' && now - st.tHeavy >= HEAVY_MS) {
-      const hz = findHorizon(video);
+    const needObj = st.auto || ['cat', 'object', 'person', 'snap'].includes(kind);
+    const needFace = st.auto || kind === 'person' || kind === 'snap';
+    if (needObj && now - st.tObj >= (kind === 'person' && !st.auto ? LIGHT_OBJ_MS * 2 : LIGHT_OBJ_MS)) { st.objects = det.detectObjects(video); st.tObj = now; }
+    if (needFace && now - st.tFace >= (st.auto ? LIGHT_FACE_MS * 2 : LIGHT_FACE_MS)) { st.faces = det.detectFaces(video); st.tFace = now; }
+    // 重い判定(0.6秒に1回):地平線と明るさ
+    if (now - st.tHeavy >= HEAVY_MS) {
+      const hz = findHorizon(video, st.subject ? (st.subject.head || st.subject.box) : null);
+      st.light = hz?.light || null;
+      // 空らしさは2回続いたら信じる
+      st.skyCount = st.light?.sky ? st.skyCount + 1 : 0;
       st.horizon = hz && st.horizon && hz.conf >= 0.5 && st.horizon.conf >= 0.5
         ? { y: st.horizon.y + (hz.y - st.horizon.y) * 0.6, conf: hz.conf } : hz;
       st.tHeavy = now;
+    }
+    // おまかせ:同じ場面が1秒続いたら切り替える
+    if (st.auto) {
+      const g = guessScene({ objects: st.objects, faces: st.faces, horizon: st.horizon, tilt: st.tiltOverride || st.tilt, sky: st.skyCount >= 2, current: st.sceneId });
+      if (g === st.sceneId || now - st.sceneAt < 2500) st.autoCand = null; // 切り替えたあと2.5秒はとどまる
+      else if (!st.autoCand || st.autoCand.id !== g) st.autoCand = { id: g, since: now };
+      else if (now - st.autoCand.since > 1000) { st.autoCand = null; useScene(g); }
+    }
+    const kind2 = sceneById(st.sceneId).subject;
+    if (['cat', 'object', 'person', 'snap'].includes(kind2)) {
+      const found = findSubject(kind2, st.objects, kind2 === 'person' || kind2 === 'snap' ? st.faces : [], st.subject);
+      if (found) { st.subject = smoothSubject(st.subject, found); st.subjectAt = now; }
+      else if (now - st.subjectAt > LOST_MS) st.subject = null;
     }
     st.detErrors = 0;
   } catch (e) {
@@ -241,11 +287,29 @@ function loop() {
   const sc = sceneById(st.sceneId);
   const tilt = st.tiltOverride || st.tilt;
   st.memo.matched = st.stab.matched;
-  const res = evaluate({ sceneId: st.sceneId, compId: st.compId, subject: st.subject, horizon: st.horizon, tilt, memo: st.memo });
+  const res = withQuality(
+    evaluate({ sceneId: st.sceneId, compId: st.compId, subject: st.subject, horizon: st.horizon, tilt, memo: st.memo }),
+    { shake: st.shake });
+  st.lastRes = res;
   // 傾きだけで判定する場面(建築物)は、判定の部品の準備を待たない
   const usable = st.ready || sc.subject === 'none';
   const out = usable ? st.stab.update(res, now) : { matched: false, instr: null };
-  if (out.justMatched) { haptic(); chime(); }
+  if (out.justMatched) { haptic(); chime(); st.matchedAt = now; }
+  // 自動撮影:合った状態が0.5秒続いたら1枚撮る。もう一度撮るのは、一度外れてから
+  if (!out.matched) st.autoFired = false;
+  else if (st.autoShot && !st.autoFired && res.ok && now - st.matchedAt >= 500 && $('preview').hidden
+    && (st.subject || res.target) && !st.autoCand && now - st.sceneAt > 1500) {
+    // 主役か目標があるときだけ撮る(何もない画面は撮らない)。場面が決まりきらないうちも撮らない
+    st.autoFired = true; shoot(true);
+  }
+  // 明るさの注意は、同じものが2回続いたら出し、2回続けて消えたら消す
+  const warn = usable ? lightWarning(st.light) : null;
+  if (st.lightAt !== st.tHeavy) {
+    st.lightAt = st.tHeavy;
+    if (warn === st.warnPending) st.warnCount++; else { st.warnPending = warn; st.warnCount = 1; }
+    if (st.warnCount >= 2) st.warnShown = warn;
+  }
+  if ($('warn').textContent !== (st.warnShown || '')) { $('warn').textContent = st.warnShown || ''; $('warn').hidden = !st.warnShown; }
 
   // 表示用の主役は毎フレーム少しずつ追いかける(矢印や枠がなめらかに動く)
   if (st.subject) {
@@ -262,6 +326,7 @@ function loop() {
   const levelThr = sc.level ?? (res.compId === 'suihei' ? 2 : null);
   drawOverlay(ctx, st.view.w, st.view.h, {
     matched: out.matched, instr: out.instr, target: res.target, subject: st.disp,
+    err: out.instr && res.instr && out.instr.key === res.instr.key ? res.instr.err : null,
     horizon: st.horizon, showHorizon: sc.subject === 'horizon' && res.compId !== 'suihei',
     tilt, showLevel: levelThr != null, levelThr,
   }, now);
@@ -273,11 +338,20 @@ function loop() {
 
 // ---------- 撮る ----------
 let shooting = false;
-$('shutter').addEventListener('click', async () => {
+$('shutter').addEventListener('click', () => shoot());
+async function shoot(auto = false) {
   if (!video.videoWidth || shooting) return;
   shooting = true;
   $('flash').classList.add('on'); setTimeout(() => $('flash').classList.remove('on'), 60);
   let blob = null;
+  // 仕上げに使う、撮った瞬間の情報(傾き・主役・目標)
+  const tilt = st.tiltOverride || st.tilt, res = st.lastRes, sc = sceneById(st.sceneId);
+  const meta = {
+    sceneId: sc.id, roll: tilt?.roll ?? null, elev: tilt?.elev ?? null,
+    box: st.subject ? { ...st.subject.box } : null,
+    focus: sc.subject === 'horizon' ? (st.horizon?.conf >= 0.5 ? { x: null, y: st.horizon.y } : null) : (st.subject ? { ...st.subject.focus } : null),
+    target: res?.target ? (res.target.type === 'line' ? { x: null, y: res.target.y } : { x: res.target.x, y: res.target.y }) : null,
+  };
   try {
     // 映像が写真と同じ 4:3 のときだけ高画質で撮る(違うと、合わせた構図と写真の範囲がずれる)
     const r = Math.max(video.videoWidth, video.videoHeight) / Math.min(video.videoWidth, video.videoHeight);
@@ -292,23 +366,85 @@ $('shutter').addEventListener('click', async () => {
       c.width = video.videoWidth; c.height = video.videoHeight;
       c.getContext('2d').drawImage(video, 0, 0);
       blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.95));
+      c.width = c.height = 0; // メモリを返す
     }
   } catch (e) { console.error(e); blob = null; } finally { shooting = false; }
   if (!blob) return;
   // 撮った写真は、このページを閉じるまで手元に残す(多すぎるときは古いものから消す)
-  st.photos.push({ blob, url: URL.createObjectURL(blob), at: new Date() });
+  st.photos.push({ blob, url: URL.createObjectURL(blob), at: new Date(), meta });
   if (st.photos.length > 15) URL.revokeObjectURL(st.photos.shift().url);
   $('thumb').style.backgroundImage = `url(${st.photos.at(-1).url})`;
   $('thumb').classList.add('has');
+  // 撮れたことが分かるように、サムネイルを一瞬大きくする(自動撮影のときは振動も)
+  $('thumb').classList.remove('pop'); void $('thumb').offsetWidth; $('thumb').classList.add('pop');
+  if (auto) haptic();
   updateSaveAll();
-});
+}
 
 function showPhoto(i) {
   st.shown = Math.max(0, Math.min(st.photos.length - 1, i));
   $('preview-img').src = st.photos[st.shown].url;
   $('preview-count').textContent = `${st.shown + 1} / ${st.photos.length}枚`;
   $('prev').disabled = st.shown === 0; $('next').disabled = st.shown === st.photos.length - 1;
+  const p = st.photos[st.shown], m = p.meta;
+  if (p.fixedFrom) $('preview-count').textContent += '(仕上げた写真)';
+  // 真上から撮った料理などや、猫・物では、水平を直さない
+  $('fix-level').hidden = !(m && !p.didLevel && m.roll != null && Math.abs(m.roll) >= 0.4 && Math.abs(m.roll) <= 15
+    && !(m.elev != null && Math.abs(m.elev) > 40) && !['cat', 'object'].includes(m.sceneId));
+  const c = m && m.focus && m.target ? cropToTarget(m.focus, m.target) : null;
+  const off = m && m.focus && m.target ? Math.hypot((m.focus.x ?? 0) - (m.target.x ?? 0), m.focus.y - m.target.y) : 0;
+  // 切ると主役の端がはみ出すときは出さない
+  const inside = !c || !m.box || (m.box.x >= c.x - 0.005 && m.box.y >= c.y - 0.005 && m.box.x + m.box.w <= c.x + c.w + 0.005 && m.box.y + m.box.h <= c.y + c.h + 0.005);
+  $('fix-crop').hidden = !(c && !p.didCrop && c.w >= 0.6 && c.w < 0.99 && off > 0.02 && inside);
 }
+
+// ---------- 撮ったあとの仕上げ(元の写真は残し、直した写真を1枚足す) ----------
+async function loadImage(blob) {
+  const img = new Image(); img.src = URL.createObjectURL(blob);
+  await img.decode(); return img;
+}
+async function addFixed(draw, from, kind, size = (W, H) => [W, H]) {
+  if (st.fixing) return;
+  st.fixing = true; $('fix-level').disabled = $('fix-crop').disabled = true;
+  let c = null, blob = null;
+  try {
+    const img = await loadImage(from.blob);
+    const W = img.naturalWidth, H = img.naturalHeight;
+    const [cw, ch] = size(W, H);
+    c = document.createElement('canvas'); c.width = Math.round(cw); c.height = Math.round(ch);
+    const g = c.getContext('2d');
+    if (!g) throw new Error('canvas');
+    g.imageSmoothingQuality = 'high';
+    draw(g, img, W, H);
+    URL.revokeObjectURL(img.src);
+    blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.95));
+  } catch (e) {
+    console.error(e);
+    $('preview-count').textContent = '仕上げに失敗しました。写真を保存してから、もう一度お試しください';
+  } finally {
+    if (c) c.width = c.height = 0; // メモリを返す
+    st.fixing = false; $('fix-level').disabled = $('fix-crop').disabled = false;
+  }
+  if (!blob) return;
+  from[kind] = true;
+  st.photos.push({ blob, url: URL.createObjectURL(blob), at: new Date(), meta: null, fixedFrom: true });
+  if (st.photos.length > 15) URL.revokeObjectURL(st.photos.shift().url);
+  $('thumb').style.backgroundImage = `url(${st.photos.at(-1).url})`;
+  showPhoto(st.photos.length - 1); updateSaveAll();
+}
+$('fix-level').addEventListener('click', () => {
+  const p = st.photos[st.shown]; const a = p.meta.roll * Math.PI / 180;
+  addFixed((g, img, W, H) => {
+    // 回したあとに角が欠けないよう、少し拡大して切り取る
+    const k = Math.min(W / (W * Math.cos(Math.abs(a)) + H * Math.sin(Math.abs(a))), H / (W * Math.sin(Math.abs(a)) + H * Math.cos(Math.abs(a))));
+    g.translate(W / 2, H / 2); g.scale(1 / k, 1 / k); g.rotate(a); g.drawImage(img, -W / 2, -H / 2);
+  }, p, 'didLevel');
+});
+$('fix-crop').addEventListener('click', () => {
+  const p = st.photos[st.shown]; const c = cropToTarget(p.meta.focus, p.meta.target);
+  // 引き伸ばさず、切った大きさのまま書き出す
+  addFixed((g, img, W, H) => g.drawImage(img, c.x * W, c.y * H, c.w * W, c.h * H, 0, 0, c.w * W, c.h * H), p, 'didCrop', (W, H) => [c.w * W, c.h * H]);
+});
 $('thumb').addEventListener('click', () => {
   if (!st.photos.length) return;
   showPhoto(st.photos.length - 1); $('preview').hidden = false;
