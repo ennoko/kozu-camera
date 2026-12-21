@@ -1,7 +1,8 @@
 // 画面の動き:カメラ、判定の回し方、表示。
 import { SCENES, COMPOSITIONS } from './data.js';
 import { evaluate, Stabilizer, sceneById, guessScene, cropToTarget, withQuality, lightWarning } from './guide.js';
-import { Detector, findSubject, smoothSubject, findHorizon, tiltFromOrientation } from './detector.js';
+import { Detector, findSubject, smoothSubject, findHorizon, tiltFromOrientation, horizonFromPixels, lightFromPixels } from './detector.js';
+import { bestCrops } from './crop.js';
 import { drawOverlay } from './overlay.js';
 import { setupFeedback, haptic, chime, setSound } from './feedback.js';
 
@@ -396,7 +397,67 @@ function showPhoto(i) {
   // 切ると主役の端がはみ出すときは出さない
   const inside = !c || !m.box || (m.box.x >= c.x - 0.005 && m.box.y >= c.y - 0.005 && m.box.x + m.box.w <= c.x + c.w + 0.005 && m.box.y + m.box.h <= c.y + c.h + 0.005);
   $('fix-crop').hidden = !(c && !p.didCrop && c.w >= 0.6 && c.w < 0.99 && off > 0.02 && inside);
+  $('crops').hidden = true; $('crops').innerHTML = '';
+  $('best').hidden = !!p.fixedFrom; $('best').disabled = false;
+  $('best').textContent = 'ベストな切り抜き';
 }
+
+// ---------- 1枚からベストな切り抜きを作る ----------
+async function analyzePhoto(img) {
+  const W = img.naturalWidth, H = img.naturalHeight;
+  const s = Math.min(1, 1024 / Math.max(W, H));
+  const c = document.createElement('canvas'); c.width = Math.round(W * s); c.height = Math.round(H * s);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  const objects = st.detector.detectObjects(c), faces = st.detector.detectFaces(c);
+  // 地平線(空らしいときだけ使う)
+  const hc = document.createElement('canvas'); hc.width = 48; hc.height = Math.round(48 * H / W);
+  hc.getContext('2d').drawImage(img, 0, 0, hc.width, hc.height);
+  const px = hc.getContext('2d').getImageData(0, 0, hc.width, hc.height).data;
+  const hz = horizonFromPixels(px, hc.width, hc.height), light = lightFromPixels(px, hc.width, hc.height, null);
+  c.width = c.height = hc.width = hc.height = 0;
+  const subject = findSubject('cat', objects, [], null) || findSubject('snap', objects, faces, null);
+  const others = objects.filter((o) => !subject || Math.abs(o.x - subject.box.x) + Math.abs(o.y - subject.box.y) > 0.02).filter((o) => o.w * o.h > 0.01);
+  const horizon = hz.conf >= 0.8 && light.sky ? hz : null;
+  return { W, H, found: !!(subject || horizon), list: bestCrops({ W, H, subject, others, horizon }) };
+}
+$('best').addEventListener('click', async () => {
+  const p = st.photos[st.shown];
+  if (!p || st.fixing) return;
+  if (!st.ready) { $('best').textContent = '準備中です。少し待ってから押してください'; return; }
+  $('best').disabled = true; $('best').textContent = '探しています…';
+  let img = null, keepDisabled = false;
+  try {
+    img = await loadImage(p.blob);
+    if (st.photos[st.shown] !== p || $('preview').hidden) return; // 途中で別の写真に移ったら何もしない
+    const { list, found } = await analyzePhoto(img);
+    if (st.photos[st.shown] !== p || $('preview').hidden) return;
+    const box = $('crops'); box.innerHTML = '';
+    if (!list.length) {
+      $('best').textContent = found ? 'いい切り抜きが見つかりませんでした' : '主役が見つかりませんでした';
+      keepDisabled = true; return;
+    }
+    const W = img.naturalWidth, H = img.naturalHeight;
+    for (const cr of list) {
+      // 小さな見本を作る
+      const t = document.createElement('canvas'); const tw = 240; t.width = tw; t.height = Math.round(tw * (cr.h * H) / (cr.w * W));
+      t.getContext('2d').drawImage(img, cr.x * W, cr.y * H, cr.w * W, cr.h * H, 0, 0, t.width, t.height);
+      const b = document.createElement('button'); b.type = 'button';
+      const im = document.createElement('img'); im.src = t.toDataURL('image/jpeg', 0.8); im.alt = '';
+      t.width = t.height = 0;
+      b.append(im, `${cr.ratio}・${cr.comp}`);
+      b.addEventListener('click', () => addFixed(
+        (g, image, w, h) => g.drawImage(image, cr.x * w, cr.y * h, cr.w * w, cr.h * h, 0, 0, cr.w * w, cr.h * h),
+        p, null, (w, h) => [cr.w * w, cr.h * h]));
+      box.appendChild(b);
+    }
+    box.hidden = false; $('best').hidden = true;
+  } catch (e) {
+    console.error(e); $('best').textContent = '切り抜きに失敗しました';
+  } finally {
+    if (img) URL.revokeObjectURL(img.src);
+    $('best').disabled = keepDisabled;
+  }
+});
 
 // ---------- 撮ったあとの仕上げ(元の写真は残し、直した写真を1枚足す) ----------
 async function loadImage(blob) {
@@ -406,6 +467,8 @@ async function loadImage(blob) {
 async function addFixed(draw, from, kind, size = (W, H) => [W, H]) {
   if (st.fixing) return;
   st.fixing = true; $('fix-level').disabled = $('fix-crop').disabled = true;
+  $('preview-count').textContent = '仕上げています…';
+  for (const b of $('crops').querySelectorAll('button')) b.disabled = true;
   let c = null, blob = null;
   try {
     const img = await loadImage(from.blob);
@@ -424,9 +487,10 @@ async function addFixed(draw, from, kind, size = (W, H) => [W, H]) {
   } finally {
     if (c) c.width = c.height = 0; // メモリを返す
     st.fixing = false; $('fix-level').disabled = $('fix-crop').disabled = false;
+    for (const b of $('crops').querySelectorAll('button')) b.disabled = false;
   }
   if (!blob) return;
-  from[kind] = true;
+  if (kind) from[kind] = true;
   st.photos.push({ blob, url: URL.createObjectURL(blob), at: new Date(), meta: null, fixedFrom: true });
   if (st.photos.length > 15) URL.revokeObjectURL(st.photos.shift().url);
   $('thumb').style.backgroundImage = `url(${st.photos.at(-1).url})`;
@@ -484,8 +548,8 @@ let pinch = null, zoomPending = null;
 function applyZoom(z) {
   if (!st.zoomCaps) return;
   if (!Number.isFinite(z)) return;
-  const lo = Math.max(st.zoomCaps.min, st.zoom0 || st.zoomCaps.min);
-  st.zoom = Math.max(lo, Math.min(st.zoomCaps.max, lo * 10, z));
+  const lo = st.zoomCaps.min; // 超広角が使えるなら、1.0×より広くもできる
+  st.zoom = Math.max(lo, Math.min(st.zoomCaps.max, (st.zoom0 || lo) * 10, z));
   updateZoomLabel();
   if (zoomPending) return;
   zoomPending = requestAnimationFrame(() => {
@@ -502,7 +566,11 @@ $('stage').addEventListener('touchmove', (e) => {
   if (pinch && e.touches.length === 2) { applyZoom(pinch.z * dist(e.touches) / pinch.d); e.preventDefault(); }
 }, { passive: false });
 $('stage').addEventListener('touchend', (e) => { if (e.touches.length < 2) pinch = null; });
-$('zoom').addEventListener('click', () => applyZoom(st.zoom0 || 1));
+// 倍率を押すと、1.0× と一番広い画角(使えるとき)を切り替える
+$('zoom').addEventListener('click', () => {
+  const wide = st.zoomCaps && st.zoomCaps.min < (st.zoom0 || 1) * 0.9;
+  applyZoom(wide && Math.abs(st.zoom - st.zoom0) < 0.01 ? st.zoomCaps.min : (st.zoom0 || 1));
+});
 $('stage').addEventListener('touchcancel', () => { pinch = null; });
 
 // ---------- オフラインでも開けるように ----------

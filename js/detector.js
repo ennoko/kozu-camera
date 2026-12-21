@@ -46,7 +46,7 @@ export class Detector {
 
   // 結果は映像に対する割合の箱 {x,y,w,h,label,score}
   detectObjects(video) {
-    const W = video.videoWidth, H = video.videoHeight;
+    const W = video.videoWidth || video.width, H = video.videoHeight || video.height;
     const r = this.obj.detectForVideo(video, this.ts());
     return r.detections.map((d) => ({
       x: d.boundingBox.originX / W, y: d.boundingBox.originY / H,
@@ -56,7 +56,7 @@ export class Detector {
   }
 
   detectFaces(video) {
-    const W = video.videoWidth, H = video.videoHeight;
+    const W = video.videoWidth || video.width, H = video.videoHeight || video.height;
     const r = this.face.detectForVideo(video, this.ts());
     return r.detections.map((d) => ({
       x: d.boundingBox.originX / W, y: d.boundingBox.originY / H,

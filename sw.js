@@ -1,8 +1,8 @@
 // 一度開いたら、次からは保存した部品で素早く開く(判定の部品も端末の中に置く)
-const CACHE = 'kozu-v5'; // 部品を更新したら数字を上げる
+const CACHE = 'kozu-v6'; // 部品を更新したら数字を上げる
 const ASSETS = [
   './', 'index.html', 'css/style.css', 'manifest.webmanifest',
-  'js/app.js', 'js/data.js', 'js/guide.js', 'js/detector.js', 'js/overlay.js', 'js/feedback.js',
+  'js/app.js', 'js/data.js', 'js/guide.js', 'js/detector.js', 'js/overlay.js', 'js/feedback.js', 'js/crop.js',
   'vendor/mediapipe/vision_bundle.mjs', 'vendor/mediapipe/wasm/vision_wasm_internal.js', 'vendor/mediapipe/wasm/vision_wasm_internal.wasm',
   'models/efficientdet_lite0.tflite', 'models/blaze_face_short_range.tflite',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',

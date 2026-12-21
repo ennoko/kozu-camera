@@ -47,6 +47,11 @@ h1 { font-size: 26px; margin: 16px 0 8px; }
 #scenes button.guess { box-shadow: inset 0 0 0 2px var(--green); }
 #warn { position: absolute; left: 10px; top: 10px; z-index: 2; padding: 6px 12px; border-radius: 999px; background: rgba(0,0,0,.6);
   color: #fde047; font-size: 14px; font-weight: 700; pointer-events: none; }
+#crops { display: flex; gap: 10px; justify-content: center; max-width: 100%; }
+#crops button { display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 12px; color: #fde047; }
+#crops img { height: 110px; max-width: 30vw; object-fit: contain; border-radius: 6px; border: 2px solid rgba(253,224,71,.6); }
+#preview img#preview-img { max-height: 56vh; }
+#preview .fix { flex-wrap: wrap; justify-content: center; }
 #preview .fix button { padding: 10px 16px !important; font-size: 15px !important; background: rgba(253,224,71,.15) !important; color: #fde047; }
 #comp { padding: 6px 14px; border-radius: 999px; background: rgba(0,0,0,.5); border: 1px solid rgba(255,255,255,.35);
   font-size: 14px; }
