@@ -22,7 +22,156 @@ function fillArrow(ctx, color) {
   ctx.stroke(); ctx.fill();
 }
 
+// ---------- お手本の形(見本カードと、画面に薄く重ねる形で共通) ----------
+// (cx, cy) が中心、h が高さ(ピクセル)。塗りと線は呼ぶ側で決める
+function earPair(ctx, cx, top, r) {
+  for (const s of [-1, 1]) {
+    ctx.moveTo(cx + s * r * 0.95, top + r * 0.55);
+    ctx.lineTo(cx + s * r * 0.75, top - r * 0.55);
+    ctx.lineTo(cx + s * r * 0.2, top + r * 0.05);
+  }
+}
+export function shapePath(ctx, shape, cx, cy, h) {
+  ctx.beginPath();
+  switch (shape) {
+    case 'catFace': {
+      const r = h * 0.4, y = cy + h * 0.08;
+      ctx.moveTo(cx + r, y); ctx.ellipse(cx, y, r, r * 0.88, 0, 0, Math.PI * 2);
+      earPair(ctx, cx, y - r * 0.88, r);
+      break;
+    }
+    case 'catSit': {
+      const r = h * 0.17, hy = cy - h * 0.3;
+      ctx.moveTo(cx + r, hy); ctx.ellipse(cx, hy, r, r * 0.9, 0, 0, Math.PI * 2);
+      earPair(ctx, cx, hy - r * 0.9, r);
+      ctx.moveTo(cx + h * 0.24, cy + h * 0.2); ctx.ellipse(cx, cy + h * 0.2, h * 0.24, h * 0.3, 0, 0, Math.PI * 2);
+      break;
+    }
+    case 'person': {
+      const r = h * 0.085, hy = cy - h * 0.4;
+      ctx.moveTo(cx + r, hy); ctx.arc(cx, hy, r, 0, Math.PI * 2);
+      ctx.moveTo(cx - h * 0.15, cy - h * 0.27);
+      ctx.lineTo(cx + h * 0.15, cy - h * 0.27); ctx.lineTo(cx + h * 0.11, cy + h * 0.5);
+      ctx.lineTo(cx - h * 0.11, cy + h * 0.5); ctx.closePath();
+      break;
+    }
+    case 'bust': {
+      const r = h * 0.2, hy = cy - h * 0.22;
+      ctx.moveTo(cx + r, hy); ctx.arc(cx, hy, r, 0, Math.PI * 2);
+      ctx.moveTo(cx - h * 0.45, cy + h * 0.5);
+      ctx.bezierCurveTo(cx - h * 0.45, cy + h * 0.08, cx + h * 0.45, cy + h * 0.08, cx + h * 0.45, cy + h * 0.5);
+      ctx.closePath();
+      break;
+    }
+    case 'cup': {
+      const w = h * 0.62, top = cy - h * 0.38, bot = cy + h * 0.5;
+      ctx.moveTo(cx - w / 2, top); ctx.lineTo(cx + w / 2, top); ctx.lineTo(cx + w * 0.42, bot); ctx.lineTo(cx - w * 0.42, bot); ctx.closePath();
+      ctx.moveTo(cx + w * 0.47, cy - h * 0.2);
+      ctx.bezierCurveTo(cx + w * 0.95, cy - h * 0.22, cx + w * 0.95, cy + h * 0.22, cx + w * 0.44, cy + h * 0.2);
+      // 湯気
+      for (const dx of [-0.15, 0.15]) {
+        ctx.moveTo(cx + w * dx, top - h * 0.08);
+        ctx.bezierCurveTo(cx + w * dx - h * 0.06, top - h * 0.2, cx + w * dx + h * 0.06, top - h * 0.3, cx + w * dx, top - h * 0.45);
+      }
+      break;
+    }
+    case 'plate': {
+      const r = h / 2;
+      ctx.moveTo(cx + r, cy); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.moveTo(cx + r * 0.64, cy); ctx.arc(cx, cy, r * 0.64, 0, Math.PI * 2);
+      break;
+    }
+    default: { // 物
+      const w = h * 0.75;
+      roundRectPath(ctx, cx - w / 2, cy - h / 2, w, h, h * 0.12);
+    }
+  }
+}
+function roundRectPath(ctx, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+// 場面ごとの線(L字・T字・四角)
+function guidePath(ctx, g, x0, y0, W, H) {
+  ctx.beginPath();
+  if (g.type === 'L') {
+    const x = x0 + g.x * W, y = y0 + g.y * H, far = g.x < 0.5 ? x0 + W : x0;
+    ctx.moveTo(x, y0); ctx.lineTo(x, y); ctx.lineTo(far, y);
+  } else if (g.type === 'T') {
+    const x = x0 + g.x * W, y = y0 + g.y * H;
+    ctx.moveTo(x0, y); ctx.lineTo(x0 + W, y); ctx.moveTo(x, y0 + H * 0.06); ctx.lineTo(x, y0 + H);
+  } else if (g.type === 'rect') {
+    ctx.rect(x0 + g.m * W, y0 + g.m * H, W * (1 - 2 * g.m), H * (1 - 2 * g.m));
+  } else if (g.type === 'thirds') {
+    for (const f of [1 / 3, 2 / 3]) { ctx.moveTo(x0 + W * f, y0); ctx.lineTo(x0 + W * f, y0 + H); ctx.moveTo(x0, y0 + H * f); ctx.lineTo(x0 + W, y0 + H * f); }
+  } else if (g.type === 'level') {
+    ctx.moveTo(x0, y0 + H / 2); ctx.lineTo(x0 + W, y0 + H / 2);
+  }
+}
+
+/** 見本カード:どう撮ればよいかを小さな絵で見せる(左下) */
+function drawExample(ctx, ex, x0, y0, w, h, right = false) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.62)'; ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); roundRectPath(ctx, x0, y0, w, h, 8); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); roundRectPath(ctx, x0, y0, w, h, 8); ctx.clip();
+  if (ex.shape === 'land' || ex.horizon != null) {
+    const hy = y0 + (ex.horizon ?? 0.5) * h;
+    ctx.fillStyle = 'rgba(125,211,252,0.28)'; ctx.fillRect(x0, y0, w, hy - y0);
+    ctx.fillStyle = 'rgba(134,239,172,0.22)'; ctx.fillRect(x0, hy, w, y0 + h - hy);
+    if (ex.shape === 'land') {
+      ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.beginPath();
+      ctx.moveTo(x0 + w * 0.05, hy); ctx.lineTo(x0 + w * 0.25, hy - h * 0.18); ctx.lineTo(x0 + w * 0.42, hy);
+      ctx.moveTo(x0 + w * 0.3, hy); ctx.lineTo(x0 + w * 0.48, hy - h * 0.12); ctx.lineTo(x0 + w * 0.66, hy); ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(253,224,71,0.9)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(x0, hy); ctx.lineTo(x0 + w, hy); ctx.stroke();
+  }
+  if (ex.lines) {
+    const g = ex.lines === 'L' ? { type: 'L', x: ex.x, y: ex.y } : ex.lines === 'T' ? { type: 'T', x: ex.x, y: ex.horizon ?? 0.45 } : ex.lines === 'rect' ? { type: 'rect', m: 0.1 } : { type: ex.lines };
+    ctx.strokeStyle = 'rgba(253,224,71,0.75)'; ctx.lineWidth = 1.2; ctx.setLineDash(ex.lines === 'thirds' ? [3, 3] : []);
+    guidePath(ctx, g, x0, y0, w, h); ctx.stroke(); ctx.setLineDash([]);
+  }
+  if (ex.shape !== 'land') {
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    shapePath(ctx, ex.shape, x0 + ex.x * w, y0 + ex.y * h, ex.s * h);
+    ctx.fill('evenodd');
+    if (ex.shape === 'cup') { ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 1.5; ctx.stroke(); }
+  }
+  ctx.restore();
+  ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.font = '600 11px -apple-system, sans-serif'; ctx.textBaseline = 'bottom';
+  ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+  const cap = ex.label ? `お手本:${ex.label}` : 'お手本';
+  const tx = right ? x0 + w - 2 : x0 + 2;
+  ctx.textAlign = right ? 'right' : 'left';
+  ctx.strokeText(cap, tx, y0 - 3); ctx.fillText(cap, tx, y0 - 3);
+  ctx.textAlign = 'left';
+}
+
+/** 目標の枠に、薄いお手本の形を重ねる */
+function drawGhost(ctx, gh, tg, W, H, t) {
+  const cx = tg.cx * W, cy = tg.cy * H, th = tg.h * H, tw = tg.w * W;
+  // 丸い形は枠の短い辺に合わせる(はみ出さない)。縦長の形は高さに合わせる
+  let h = th, y = cy;
+  if (gh === 'bust') { h = th * 2.5; y = cy + th * 0.55; } // 頭の枠に合わせて肩まで
+  else if (gh === 'catFace') h = Math.min(th, tw) * 1.1;
+  else if (gh === 'plate') h = Math.min(th, tw);
+  else if (gh === 'catSit') h = Math.min(th, tw * 1.8);
+  ctx.save();
+  ctx.globalAlpha = 0.22 + 0.06 * Math.sin(t / 300);
+  ctx.fillStyle = '#fff';
+  shapePath(ctx, gh, cx, y, h);
+  ctx.fill('evenodd');
+  ctx.globalAlpha = 0.6; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.setLineDash([6, 6]);
+  ctx.stroke(); ctx.setLineDash([]);
+  ctx.restore();
+}
+
 let arrowSide = 'low';
+let exSide = false;
+function exRight(v) { if (v.exRight !== undefined) exSide = v.exRight; return exSide; }
 const ANG = { right: 0, down: Math.PI / 2, left: Math.PI, up: -Math.PI / 2 };
 
 export function drawOverlay(ctx, W, H, v, t) {
@@ -37,6 +186,16 @@ export function drawOverlay(ctx, W, H, v, t) {
   ctx.stroke();
 
   const col = v.matched ? GREEN : WHITE;
+
+  // 場面の線(L字・T字・真上からの四角)
+  if (v.guide) {
+    ctx.strokeStyle = v.matched ? GREEN : 'rgba(253,224,71,0.8)'; ctx.lineWidth = 3; ctx.setLineDash([]);
+    // T字の横線は「地平線の目標」なので点線(実際の地平線の実線と見分ける)
+    ctx.setLineDash(v.guide.type === 'T' ? [14, 10] : []);
+    guidePath(ctx, v.guide, 0, 0, W, H); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // お手本の形(目標の位置に薄く)
+  if (v.ghost && v.target?.type === 'point' && !v.matched) drawGhost(ctx, v.ghost, v.target, W, H, t);
 
   // 地平線と目標の線
   if (v.horizon && v.horizon.conf >= 0.5 && v.showHorizon) {
@@ -122,6 +281,16 @@ export function drawOverlay(ctx, W, H, v, t) {
       ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.fill();
     }
     ctx.restore();
+  }
+
+  // 見本カード(左上。明るさの注意の下。下の指示の言葉と重ならないように)
+  if (v.example) {
+    const w = Math.round(Math.min(W * 0.24, 120)), h = Math.round(w * H / W);
+    // 目標が左にあるときは右側に出して、目標やお手本の形と重ならないようにする
+    const tx = v.target?.type === 'point' ? v.target.cx : (v.guide?.type === 'L' ? v.guide.x : 1);
+    if (tx < 0.5) v.exRight = true; else if (tx > 0.55) v.exRight = false;
+    const r = exRight(v);
+    drawExample(ctx, v.example, r ? W - w - 10 : 10, 64, w, h, r);
   }
 
   // 合ったら画面のふちを緑に

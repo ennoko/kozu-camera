@@ -1,5 +1,5 @@
 // 画面の動き:カメラ、判定の回し方、表示。
-import { SCENES, COMPOSITIONS } from './data.js';
+import { SCENES, COMPOSITIONS, EXAMPLES } from './data.js';
 import { evaluate, Stabilizer, sceneById, guessScene, cropToTarget, withQuality, lightWarning } from './guide.js';
 import { Detector, findSubject, smoothSubject, shiftSubject, findHorizon, tiltFromOrientation, horizonFromPixels, lightFromPixels } from './detector.js';
 import { bestCrops } from './crop.js';
@@ -33,6 +33,7 @@ const st = {
   memo: {}, stab: new Stabilizer(), view: null,
   stream: null, photos: [], shown: 0, detErrors: 0,
   sound: localStorage.getItem('kozu.sound') !== 'off',
+  model: localStorage.getItem('kozu.model') !== 'off', // お手本を重ねる
 };
 window.__kozu = st; // 動作確認用
 
@@ -220,6 +221,36 @@ $('autoshot').addEventListener('click', () => {
   updateAutoShot();
 });
 
+function updateModel() {
+  $('model').setAttribute('aria-pressed', String(st.model));
+  $('model').textContent = st.model ? 'お手本 入' : 'お手本 切';
+}
+updateModel();
+$('model').addEventListener('click', () => {
+  st.model = !st.model; localStorage.setItem('kozu.model', st.model ? 'on' : 'off'); updateModel();
+});
+
+const exCache = {};
+function exampleFor(sc, compId) {
+  const k = `${sc.id}.${compId}`;
+  if (!(k in exCache)) {
+    const ex = EXAMPLES[k] || EXAMPLES[compId];
+    exCache[k] = ex ? { ...ex, label: COMPOSITIONS[compId]?.hint || '' } : null;
+  }
+  return exCache[k];
+}
+
+// 目標の位置に重ねるお手本の形
+const DRINKS = new Set(['cup', 'wine glass', 'bottle']);
+function ghostShape(sc, compId, subj) {
+  if (!subj) return null;
+  if (sc.subject === 'cat') return subj.head || compId === 'kao' ? 'catFace' : 'catSit';
+  // 頭の枠が目標のときだけ肩まで描く。体全体が目標(日の丸)なら全身の形
+  if (sc.subject === 'person' || (sc.subject === 'snap' && subj.head)) return subj.head && compId !== 'hinomaru' ? 'bust' : 'person';
+  if (sc.subject === 'food') return compId === 'lji' && DRINKS.has(subj.label) ? 'cup' : 'plate';
+  return 'object';
+}
+
 $('sound').setAttribute('aria-pressed', String(st.sound));
 $('sound').textContent = st.sound ? '🔔' : '🔕';
 $('sound').addEventListener('click', () => {
@@ -248,10 +279,10 @@ function detect(now) {
   const kind = sc.subject;
   const det = st.detector;
   try {
-    const needObj = st.auto || ['cat', 'object', 'person', 'snap'].includes(kind);
+    const needObj = st.auto || ['cat', 'object', 'food', 'person', 'snap'].includes(kind);
     const needFace = st.auto || kind === 'person' || kind === 'snap';
     // 猫・物と、動いているときだけ約15回/秒。ほかは約8回/秒(熱と電池を抑える)
-    const objEvery = (kind === 'cat' || kind === 'object' || st.moving) ? LIGHT_OBJ_MS : LIGHT_OBJ_MS * 2;
+    const objEvery = (kind === 'cat' || kind === 'object' || kind === 'food' || st.moving) ? LIGHT_OBJ_MS : LIGHT_OBJ_MS * 2;
     if (needObj && now - st.tObj >= objEvery) { st.objects = det.detectObjects(video); st.tObj = now; }
     if (needFace && now - st.tFace >= (st.auto ? LIGHT_FACE_MS * 2 : LIGHT_FACE_MS)) { st.faces = det.detectFaces(video); st.tFace = now; }
     // 重い判定(0.6秒に1回):地平線と明るさ
@@ -272,7 +303,7 @@ function detect(now) {
       else if (now - st.autoCand.since > 1000) { st.autoCand = null; useScene(g); }
     }
     const kind2 = sceneById(st.sceneId).subject;
-    if (['cat', 'object', 'person', 'snap'].includes(kind2)) {
+    if (['cat', 'object', 'food', 'person', 'snap'].includes(kind2)) {
       const found = findSubject(kind2, st.objects, kind2 === 'person' || kind2 === 'snap' ? st.faces : [], st.subject);
       // 主役の位置を決めた判定の時刻(顔なら顔の判定、それ以外は物の判定)
       const detAt = found ? (found.label === 'face' ? st.tFace : st.tObj) : 0;
@@ -368,7 +399,10 @@ function loop() {
   drawOverlay(ctx, st.view.w, st.view.h, {
     matched: out.matched, instr: out.instr, target: res.target, subject: st.disp,
     err: out.instr && res.instr && out.instr.key === res.instr.key ? res.instr.err : null,
-    horizon: st.horizon, showHorizon: sc.subject === 'horizon' && res.compId !== 'suihei',
+    horizon: st.horizon, showHorizon: (sc.subject === 'horizon' && res.compId !== 'suihei') || res.compId === 'tji',
+    guide: res.guide || null,
+    ghost: st.model ? ghostShape(sc, res.compId, st.disp) : null,
+    example: st.model ? exampleFor(sc, res.compId) : null,
     tilt, showLevel: levelThr != null, levelThr,
   }, now);
 
@@ -431,7 +465,7 @@ function showPhoto(i) {
   if (p.fixedFrom) $('preview-count').textContent += '(仕上げた写真)';
   // 真上から撮った料理などや、猫・物では、水平を直さない
   $('fix-level').hidden = !(m && !p.didLevel && m.roll != null && Math.abs(m.roll) >= 0.4 && Math.abs(m.roll) <= 15
-    && !(m.elev != null && Math.abs(m.elev) > 40) && !['cat', 'object'].includes(m.sceneId));
+    && !(m.elev != null && Math.abs(m.elev) > 40) && !['cat', 'object', 'food'].includes(m.sceneId));
   const c = m && m.focus && m.target ? cropToTarget(m.focus, m.target) : null;
   const off = m && m.focus && m.target ? Math.hypot((m.focus.x ?? 0) - (m.target.x ?? 0), m.focus.y - m.target.y) : 0;
   // 切ると主役の端がはみ出すときは出さない

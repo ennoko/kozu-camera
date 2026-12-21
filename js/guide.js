@@ -1,10 +1,12 @@
 // 仕組み:主役の位置・大きさとスマホの傾きから、次にやることを1つだけ決める。
 // 座標はすべてカメラ映像に対する割合(0〜1、yは下向き)。画面や端末に依存しない純粋な関数にしてある。
-import { SCENES, COMPOSITIONS, TEXT, MISSING_TEXT, OBJECT_EXCLUDE } from './data.js';
+import { SCENES, COMPOSITIONS, TEXT, MISSING_TEXT, OBJECT_EXCLUDE, FOOD_LABELS } from './data.js';
 
 export const sceneById = (id) => SCENES.find((s) => s.id === id) || SCENES[0];
 
 const THIRDS = [1 / 3, 2 / 3];
+// 主役が見つからないときにも出しておく線
+const GUIDE_ONLY = { lji: { type: 'L', x: 1 / 3, y: 2 / 3 }, shikaku: { type: 'rect', m: 0.1 }, tji: { type: 'T', x: 0.5, y: 0.5 } };
 
 function word(key, big) {
   const t = TEXT[key];
@@ -33,7 +35,7 @@ function zoomInstr(dir, big) {
 // --- 個々の判定。合っていれば null、ずれていれば指示を返す ---
 
 function checkLevel(tilt, thr) {
-  if (!tilt || thr == null) return null;
+  if (!tilt || thr == null || tilt.roll == null) return null;
   if (Math.abs(tilt.roll) <= thr) return null;
   // roll>0 は時計回りに傾いている → 反時計回りに戻す
   return {
@@ -100,9 +102,85 @@ function targetFrame(subject, pt) {
 
 // --- 構図ごとの判定 ---
 
-function evalSubjectComp(compId, scene, subject, tol, memo) {
+function evalSubjectComp(compId, scene, subject, tol, memo, env = {}) {
   const head = subject.head;
+  const tilt = env.tilt;
   switch (compId) {
+    case 'lji': {
+      // L字:飲み物やデザートを下の交点(左右どちらか近い方)に置き、反対側の上を空ける
+      const pt = nearestThird(subject.focus, memo, [2 / 3]);
+      const target = targetFrame(subject, pt);
+      const guide = { type: 'L', x: pt.x, y: pt.y };
+      const big = Math.max(subject.box.w, subject.box.h);
+      if (big > 0.55) return { instr: { ...zoomInstr('out', big > 0.75), first: true }, target, guide };
+      if (big < 0.15) return { instr: zoomInstr('in', big < 0.08), target, guide };
+      return { instr: checkPoint(subject.focus, pt, tol), target, guide };
+    }
+    case 'shikaku': {
+      // 真上から:カメラを真下に向け、お皿を真ん中に、まわりに少し余白
+      const guide = { type: 'rect', m: 0.1 };
+      const pt = { x: 0.5, y: 0.5 };
+      const target = { type: 'point', x: 0.5, y: 0.5, w: 0.8, h: 0.8, cx: 0.5, cy: 0.5 };
+      // 向きが測れないのに「合った」と出さない
+      if (!tilt || tilt.elev == null) return { instr: { key: 'noTilt', text: TEXT.noTilt, arrow: null, first: true }, target: null, guide };
+      {
+        const lim = memo.matched ? -60 : -68;
+        if (tilt.elev > lim) {
+          return { instr: { key: 'overhead', text: word('overhead', tilt.elev > -45), arrow: { type: 'tilt', dir: 'down' }, err: (tilt.elev + 90) / 90, first: true }, target: null, guide };
+        }
+      }
+      const c = { x: subject.box.x + subject.box.w / 2, y: subject.box.y + subject.box.h / 2 };
+      const big = Math.max(subject.box.w, subject.box.h);
+      if (big < 0.45) return { instr: zoomInstr('in', big < 0.25), target, guide };
+      if (big > 0.92) return { instr: zoomInstr('out', false), target, guide };
+      return { instr: checkPoint(c, pt, tol * 1.5), target, guide };
+    }
+    case 'tji': {
+      // T字:人を左右の真ん中に。地平線は頭にかからず、胸のあたりを通す(スマホの高さで変わる)
+      const ref = head || subject.box;
+      const pt = { x: 0.5, y: subject.focus.y };
+      const target = targetFrame(subject, pt);
+      const lv = checkLevel(tilt, 2 * (memo.matched ? 1.7 : 1));
+      if (lv) return { instr: { ...lv, first: true }, target, guide: { type: 'T', x: 0.5, y: env.horizon?.y ?? 0.5 } };
+      const hz = env.horizon && env.horizon.conf >= 0.5 ? env.horizon : null;
+      const hb = ref.y + ref.h;
+      const lo = hb + 0.02, hi = Math.max(lo + 0.05, Math.min(0.95, hb + Math.max(0.12, ref.h * 2.5)));
+      const wantY = Math.min(hi, hb + Math.max(0.05, ref.h * 0.8));
+      const guide = { type: 'T', x: 0.5, y: hz ? wantY : 0.5 };
+      const px = checkPoint(subject.focus, { x: 0.5, y: subject.focus.y }, tol);
+      if (px) return { instr: px, target, guide };
+      if (hz) {
+        const slack = memo.matched ? 0.03 : 0;
+        // 地平線が頭にかかる・上すぎる → スマホを低く。下すぎる → 高く
+        if (hz.y < lo - slack) return { instr: { key: 'lower', text: word('lower', lo - hz.y > 0.12), arrow: { type: 'move', dir: 'down' }, err: lo - hz.y }, target, guide };
+        if (hz.y > hi + slack) return { instr: { key: 'higher', text: word('higher', hz.y - hi > 0.12), arrow: { type: 'move', dir: 'up' }, err: hz.y - hi }, target, guide };
+      }
+      return { instr: null, target, guide };
+    }
+    case 'mesen': {
+      // 猫の目の高さ:上から見下ろさない(スマホが下を向きすぎていたら、しゃがんでもらう)。顔は上の交点に
+      const r = evalSubjectComp('sanbun', scene, subject, tol, memo, env);
+      if (tilt && tilt.elev != null) {
+        const lim = memo.matched ? -32 : -25;
+        if (tilt.elev < lim) {
+          return { instr: { key: 'crouch', text: word('crouch', tilt.elev < -40), arrow: { type: 'move', dir: 'down' }, err: (lim - tilt.elev) / 60, first: true }, target: r.target };
+        }
+      }
+      return r;
+    }
+    case 'kao': {
+      // 顔アップ:猫の顔(取れないときは体)を画面の真ん中に大きく
+      const ref = head || subject.box;
+      const size = head ? ref.h : Math.max(ref.w, ref.h);
+      const want = head ? 0.38 : 0.6;
+      const pt = { x: 0.5, y: head ? 0.45 : 0.5 };
+      const k = Math.max(1, want / size);
+      const target = { type: 'point', x: pt.x, y: pt.y, w: ref.w * k, h: ref.h * k, cx: pt.x, cy: pt.y };
+      const slack = memo.matched ? 0.06 : 0;
+      if (size < want - slack) return { instr: zoomInstr('in', size < want * 0.5), target };
+      if (size > 0.85) return { instr: zoomInstr('out', false), target };
+      return { instr: checkPoint(subject.focus, pt, tol * 2), target };
+    }
     case 'sanbun': {
       // 顔があるときは上の交点に置く
       const rows = head ? [1 / 3] : THIRDS;
@@ -137,7 +215,7 @@ function evalSubjectComp(compId, scene, subject, tol, memo) {
       return { instr: checkPoint(subject.focus, pt, tol * 2.5), target };
     }
     case 'zujou': {
-      if (!head) return evalSubjectComp('sanbun', scene, subject, tol, memo);
+      if (!head) return evalSubjectComp('sanbun', scene, subject, tol, memo, env);
       if (head.h < 0.05) return { instr: zoomInstr('in', true), target: null };
       const top = Math.max(0, head.y - head.h * 0.35); // 髪の分
       const lo = memo.matched ? 0.04 : 0.06, hi = memo.matched ? 0.2 : 0.16;
@@ -203,17 +281,21 @@ export function evaluate(s) {
   // 3. 主役を使う場面
   if (!s.subject) {
     if (scene.subject === 'snap') return out(null, null); // 主役がなくても水平がそろえば撮れる
-    return { ok: false, instr: { key: 'missing', text: MISSING_TEXT[scene.subject], arrow: null }, target: null, compId, missing: true };
+    return { ok: false, instr: { key: 'missing', text: MISSING_TEXT[scene.subject], arrow: null }, target: null, compId, missing: true, guide: GUIDE_ONLY[compId] || null };
   }
   // 構図の目標は常に見せる。端で切れているなど先に直すことがあれば、指示はそちらを出す
-  const r = evalSubjectComp(compId, scene, s.subject, tol, memo);
-  if (r.instr?.first) return out(r.instr, r.target);
-  for (const a of scene.always) {
-    if (a === compId) continue;
-    const pre = evalSubjectComp(a, scene, s.subject, tol, memo);
-    if (pre.instr) return out(pre.instr, r.target);
+  const env = { tilt: s.tilt, horizon: s.horizon };
+  const r = evalSubjectComp(compId, scene, s.subject, tol, memo, env);
+  const g = { guide: r.guide || null };
+  if (r.instr?.first) return out(r.instr, r.target, g);
+  if (!COMPOSITIONS[compId]?.skipAlways) {
+    for (const a of scene.always) {
+      if (a === compId) continue;
+      const pre = evalSubjectComp(a, scene, s.subject, tol, memo, env);
+      if (pre.instr) return out(pre.instr, r.target, g);
+    }
   }
-  return out(r.instr, r.target);
+  return out(r.instr, r.target, g);
 }
 
 /** 構図が合っていても、ブレそうなときは合図を出さない(撮る前の品質チェック) */
@@ -293,6 +375,8 @@ export function guessScene({ objects = [], faces = [], horizon = null, tilt = nu
   const people = objects.filter((o) => o.label === 'person');
   if (bigFace || people.some((p) => area(p) > keep('person', 0.05, 0.08))) return 'person';
   if (people.length) return 'snap';
+  const food = objects.find((o) => FOOD_LABELS.has(o.label) && area(o) > keep('food', 0.015, 0.025) && area(o) < 0.95);
+  if (food) return 'food';
   const thing = objects.find((o) => !OBJECT_EXCLUDE.has(o.label) && area(o) > keep('object', 0.02, 0.03) && area(o) < 0.9);
   if (thing) return 'object';
   const elev = tilt && tilt.elev != null ? tilt.elev : 0;

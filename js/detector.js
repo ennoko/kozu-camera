@@ -2,7 +2,7 @@
 // 軽い判定:顔と物の位置(MediaPipe)→ 矢印を素早く動かす
 // 重い判定:地平線(明るさと色の境目)→ 0.6秒に1回
 import { FilesetResolver, ObjectDetector, FaceDetector } from '../vendor/mediapipe/vision_bundle.mjs';
-import { OBJECT_EXCLUDE } from './data.js';
+import { OBJECT_EXCLUDE, FOOD_LABELS } from './data.js';
 
 const BASE = new URL('..', import.meta.url).href;
 
@@ -126,6 +126,14 @@ export function findSubject(kind, objects, faces, prev) {
       return { box, head, focus: center(head), label: 'person' };
     }
     if (kind === 'person') return null;
+  }
+  if (kind === 'food') {
+    // 料理・飲み物:大きいものを優先(お皿・カップ)。前の主役に近いものも優先
+    const foods = objects.filter((o) => FOOD_LABELS.has(o.label) && area(o) < 0.95);
+    const f = pick(foods, prevBox, (o) => o.score + Math.sqrt(area(o)) * 1.5);
+    if (!f) return null;
+    const box = clip(f);
+    return { box, head: null, focus: center(box), label: f.label };
   }
   // 物(スナップで人がいないときも)
   const things = objects.filter((o) => !OBJECT_EXCLUDE.has(o.label) && area(o) < 0.9);
