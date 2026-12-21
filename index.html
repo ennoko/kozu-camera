@@ -33,6 +33,7 @@
     <video id="v" playsinline muted autoplay></video>
     <canvas id="ov"></canvas>
     <div id="flash"></div>
+    <button id="zoom" type="button" aria-label="拡大を元に戻す" hidden>1.0×</button>
   </div>
   <header id="top">
     <nav id="scenes" aria-label="場面"></nav>
@@ -49,11 +50,12 @@
 <div id="preview" hidden>
   <img id="preview-img" alt="撮った写真">
   <p id="preview-count" class="hint"></p>
-  <p class="hint">写真を長押ししても保存できます</p>
+  <p class="hint">アプリを終わると消えます。長押しでも保存できます</p>
+  <button id="saveall" type="button" hidden></button>
   <div class="row">
     <button id="prev" type="button" aria-label="前の写真">◀</button>
     <button id="close" type="button">閉じる</button>
-    <button id="save" class="primary" type="button">保存・共有</button>
+    <button id="save" class="primary" type="button">保存</button>
     <button id="next" type="button" aria-label="次の写真">▶</button>
   </div>
 </div>

@@ -13,6 +13,9 @@ const LIGHT_FACE_MS = 33;   // 顔の位置:軽い判定(約30回/秒)
 const HEAVY_MS = 600;       // 地平線:重い判定(0.6秒に1回)
 const LOST_MS = 700;        // 主役を見失っても、この間は前の位置を使う
 
+// 写真と同じ 4:3 の映像で誘導する(標準カメラと同じ縦横比)
+const VIDEO_BASE = { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 }, aspectRatio: { ideal: 4 / 3 } };
+
 const st = {
   sceneId: localStorage.getItem('kozu.scene') || 'cat',
   compId: null,
@@ -77,11 +80,27 @@ function onOrientation(e) {
 
 async function startCamera() {
   if (st.stream) st.stream.getTracks().forEach((t) => t.stop());
-  st.stream = await navigator.mediaDevices.getUserMedia({
-    audio: false,
-    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-  });
+  st.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: VIDEO_BASE });
   video.srcObject = st.stream;
+  const track = st.stream.getVideoTracks()[0];
+  // 高画質の撮影(iOS 18.4 以降の Safari など)。使えなければ映像の1コマを使う
+  st.imageCapture = ('ImageCapture' in window) ? new window.ImageCapture(track) : null;
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  st.zoomCaps = caps.zoom && caps.zoom.max > caps.zoom.min ? caps.zoom : null;
+  st.zoom = track.getSettings ? (track.getSettings().zoom || st.zoomCaps?.min || 1) : 1;
+  st.zoom0 = st.zoom; // 起動したときの倍率を「1.0×」とする
+  st.photoSettings = null;
+  if (st.imageCapture) {
+    // 写真は約1200万画素までにする(大きすぎるとメモリが足りなくなる)
+    st.imageCapture.getPhotoCapabilities().then((pc) => {
+      const w = pc?.imageWidth, h = pc?.imageHeight;
+      if (w?.max && h?.max) {
+        const scale = Math.min(1, Math.sqrt(12.5e6 / (w.max * h.max)));
+        st.photoSettings = { imageWidth: Math.round(w.max * scale), imageHeight: Math.round(h.max * scale) };
+      }
+    }).catch(() => {});
+  }
+  updateZoomLabel();
   await video.play().catch(() => {});
   await new Promise((r) => (video.videoWidth ? r() : video.addEventListener('loadedmetadata', r, { once: true })));
   layout();
@@ -253,25 +272,41 @@ function loop() {
 }
 
 // ---------- 撮る ----------
+let shooting = false;
 $('shutter').addEventListener('click', async () => {
-  if (!video.videoWidth) return;
-  const c = document.createElement('canvas');
-  c.width = video.videoWidth; c.height = video.videoHeight;
-  c.getContext('2d').drawImage(video, 0, 0);
+  if (!video.videoWidth || shooting) return;
+  shooting = true;
   $('flash').classList.add('on'); setTimeout(() => $('flash').classList.remove('on'), 60);
-  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
+  let blob = null;
+  try {
+    // 映像が写真と同じ 4:3 のときだけ高画質で撮る(違うと、合わせた構図と写真の範囲がずれる)
+    const r = Math.max(video.videoWidth, video.videoHeight) / Math.min(video.videoWidth, video.videoHeight);
+    if (st.imageCapture && Math.abs(r - 4 / 3) < 0.05) {
+      try {
+        const shot = st.photoSettings ? st.imageCapture.takePhoto(st.photoSettings) : st.imageCapture.takePhoto();
+        blob = await Promise.race([shot, new Promise((_, rej) => setTimeout(() => rej(new Error('時間切れ')), 3000))]);
+      } catch (e) { console.warn('高画質の撮影に失敗したので映像から切り出します', e); blob = null; }
+    }
+    if (!blob) {
+      const c = document.createElement('canvas');
+      c.width = video.videoWidth; c.height = video.videoHeight;
+      c.getContext('2d').drawImage(video, 0, 0);
+      blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.95));
+    }
+  } catch (e) { console.error(e); blob = null; } finally { shooting = false; }
   if (!blob) return;
   // 撮った写真は、このページを閉じるまで手元に残す(多すぎるときは古いものから消す)
   st.photos.push({ blob, url: URL.createObjectURL(blob), at: new Date() });
-  if (st.photos.length > 30) URL.revokeObjectURL(st.photos.shift().url);
+  if (st.photos.length > 15) URL.revokeObjectURL(st.photos.shift().url);
   $('thumb').style.backgroundImage = `url(${st.photos.at(-1).url})`;
   $('thumb').classList.add('has');
+  updateSaveAll();
 });
 
 function showPhoto(i) {
   st.shown = Math.max(0, Math.min(st.photos.length - 1, i));
   $('preview-img').src = st.photos[st.shown].url;
-  $('preview-count').textContent = `${st.shown + 1} / ${st.photos.length}枚(アプリを閉じると消えます。残す写真は保存してください)`;
+  $('preview-count').textContent = `${st.shown + 1} / ${st.photos.length}枚`;
   $('prev').disabled = st.shown === 0; $('next').disabled = st.shown === st.photos.length - 1;
 }
 $('thumb').addEventListener('click', () => {
@@ -281,16 +316,58 @@ $('thumb').addEventListener('click', () => {
 $('prev').addEventListener('click', () => showPhoto(st.shown - 1));
 $('next').addEventListener('click', () => showPhoto(st.shown + 1));
 $('close').addEventListener('click', () => { $('preview').hidden = true; });
-$('save').addEventListener('click', async () => {
-  const p = st.photos[st.shown];
-  if (!p) return;
-  const name = `kozu-${p.at.toISOString().replace(/[-:T]/g, '').slice(0, 14)}.jpg`;
-  const file = new File([p.blob], name, { type: 'image/jpeg' });
-  if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+const fileOf = (p) => {
+  const type = p.blob.type || 'image/jpeg', ext = type.includes('png') ? 'png' : type.includes('heic') ? 'heic' : 'jpg';
+  return new File([p.blob], `kozu-${p.at.toISOString().replace(/[-:T]/g, '').slice(0, 14)}-${st.photos.indexOf(p) + 1}.${ext}`, { type });
+};
+async function sharePhotos(list) {
+  const files = list.map(fileOf);
+  if (navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files }); list.forEach((p) => (p.saved = true)); updateSaveAll(); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
   }
-  const a = document.createElement('a'); a.href = p.url; a.download = name; a.click();
-});
+  // 共有が使えないときは、いま表示している1枚だけを開く(保存済みの印は付けない。長押しで保存してもらう)
+  const p = list[list.length - 1];
+  const a = document.createElement('a'); a.href = p.url; a.download = fileOf(p).name; a.click();
+}
+function updateSaveAll() {
+  const n = st.photos.filter((p) => !p.saved).length;
+  $('saveall').hidden = n < 2;
+  $('saveall').textContent = `まだ保存していない${n}枚をまとめて保存`;
+}
+$('save').addEventListener('click', () => { const p = st.photos[st.shown]; if (p) sharePhotos([p]); });
+$('saveall').addEventListener('click', () => sharePhotos(st.photos.filter((p) => !p.saved)));
+
+// ---------- 2本指で拡大・縮小 ----------
+function updateZoomLabel() {
+  const el = $('zoom');
+  el.hidden = !st.zoomCaps;
+  if (st.zoomCaps) el.textContent = `${(st.zoom / (st.zoom0 || 1)).toFixed(1)}×`;
+}
+let pinch = null, zoomPending = null;
+function applyZoom(z) {
+  if (!st.zoomCaps) return;
+  if (!Number.isFinite(z)) return;
+  const lo = Math.max(st.zoomCaps.min, st.zoom0 || st.zoomCaps.min);
+  st.zoom = Math.max(lo, Math.min(st.zoomCaps.max, lo * 10, z));
+  updateZoomLabel();
+  if (zoomPending) return;
+  zoomPending = requestAnimationFrame(() => {
+    zoomPending = null;
+    const track = st.stream?.getVideoTracks()[0];
+    track?.applyConstraints({ ...VIDEO_BASE, advanced: [{ zoom: st.zoom }] }).catch((e) => console.warn(e));
+  });
+}
+const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+$('stage').addEventListener('touchstart', (e) => {
+  if (e.touches.length === 2 && st.zoomCaps && dist(e.touches) > 10) { pinch = { d: dist(e.touches), z: st.zoom }; e.preventDefault(); }
+}, { passive: false });
+$('stage').addEventListener('touchmove', (e) => {
+  if (pinch && e.touches.length === 2) { applyZoom(pinch.z * dist(e.touches) / pinch.d); e.preventDefault(); }
+}, { passive: false });
+$('stage').addEventListener('touchend', (e) => { if (e.touches.length < 2) pinch = null; });
+$('zoom').addEventListener('click', () => applyZoom(st.zoom0 || 1));
+$('stage').addEventListener('touchcancel', () => { pinch = null; });
 
 // ---------- オフラインでも開けるように ----------
 if ('serviceWorker' in navigator && location.protocol === 'https:') {

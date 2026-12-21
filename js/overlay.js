@@ -22,6 +22,7 @@ function fillArrow(ctx, color) {
   ctx.stroke(); ctx.fill();
 }
 
+let arrowSide = 'low';
 const ANG = { right: 0, down: Math.PI / 2, left: Math.PI, up: -Math.PI / 2 };
 
 export function drawOverlay(ctx, W, H, v, t) {
@@ -67,12 +68,6 @@ export function drawOverlay(ctx, W, H, v, t) {
     roundRect(ctx, x, y, w, h, 14); ctx.stroke();
     ctx.setLineDash([]);
     ctx.beginPath(); ctx.arc(tg.x * W, tg.y * H, 14 + (v.matched ? 0 : pulse * 4), 0, Math.PI * 2); ctx.stroke();
-    // 今の位置から目標への細い線
-    if (v.subject && !v.matched) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 2; ctx.setLineDash([4, 6]);
-      ctx.beginPath(); ctx.moveTo(v.subject.focus.x * W, v.subject.focus.y * H); ctx.lineTo(tg.x * W, tg.y * H); ctx.stroke();
-      ctx.setLineDash([]);
-    }
   }
 
   // 水平の目印(傾きを見る場面)
@@ -93,7 +88,13 @@ export function drawOverlay(ctx, W, H, v, t) {
   // 矢印(スマホを動かす向き)
   const a = v.instr?.arrow;
   if (a && !v.matched) {
-    const cx = W / 2, cy = H / 2, len = S * 0.28, head = S * 0.1, shaft = S * 0.05;
+    // 移動の矢印は主役に重ならないよう、主役と反対側の半分に出す
+    const move = a.type === 'move' || a.type === 'tilt';
+    const fy = v.subject ? v.subject.focus.y : (v.target?.type === 'point' ? v.target.y : 0.5);
+    // 境目で行ったり来たりしないよう、前に出した側を少し優先する
+    if (fy < 0.45) arrowSide = 'low'; else if (fy > 0.55) arrowSide = 'high';
+    const cx = W / 2, cy = move && (v.subject || v.target?.type === 'point') ? H * (arrowSide === 'low' ? 0.72 : 0.28) : H / 2;
+    const len = S * 0.24, head = S * 0.09, shaft = S * 0.045;
     const bob = pulse * S * 0.025;
     ctx.save(); ctx.translate(cx, cy);
     if (a.type === 'move' || a.type === 'tilt') {
