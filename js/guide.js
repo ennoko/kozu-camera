@@ -167,7 +167,8 @@ export function evaluate(s) {
   const scene = sceneById(s.sceneId);
   const compId = scene.comps.includes(s.compId) ? s.compId : scene.comps[0];
   const memo = s.memo || {};
-  const tol = memo.matched ? 0.075 : 0.05;
+  // 動いている主役(猫など)は、少し甘めに「合った」とする
+  const tol = memo.matched || memo.moving ? 0.075 : 0.05;
   const loose = memo.matched ? 1.7 : 1;
   const out = (instr, target, extra = {}) => ({ ok: !instr, instr: instr || { key: 'ok', text: TEXT.ok, arrow: null }, target, compId, ...extra });
 

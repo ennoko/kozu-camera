@@ -1,7 +1,7 @@
 // 画面の動き:カメラ、判定の回し方、表示。
 import { SCENES, COMPOSITIONS } from './data.js';
 import { evaluate, Stabilizer, sceneById, guessScene, cropToTarget, withQuality, lightWarning } from './guide.js';
-import { Detector, findSubject, smoothSubject, findHorizon, tiltFromOrientation, horizonFromPixels, lightFromPixels } from './detector.js';
+import { Detector, findSubject, smoothSubject, shiftSubject, findHorizon, tiltFromOrientation, horizonFromPixels, lightFromPixels } from './detector.js';
 import { bestCrops } from './crop.js';
 import { drawOverlay } from './overlay.js';
 import { setupFeedback, haptic, chime, setSound } from './feedback.js';
@@ -9,7 +9,8 @@ import { setupFeedback, haptic, chime, setSound } from './feedback.js';
 const $ = (id) => document.getElementById(id);
 const video = $('v'), canvas = $('ov'), ctx = canvas.getContext('2d');
 
-const LIGHT_OBJ_MS = 120;   // 物の位置:軽い判定(約8回/秒)
+const LIGHT_OBJ_MS = 66;    // 物の位置:軽い判定(約15回/秒)
+const PREDICT_MAX_MS = 250; // 動きの予測は最大この時間先まで
 const LIGHT_FACE_MS = 33;   // 顔の位置:軽い判定(約30回/秒)
 const HEAVY_MS = 600;       // 地平線:重い判定(0.6秒に1回)
 const LOST_MS = 700;        // 主役を見失っても、この間は前の位置を使う
@@ -21,6 +22,8 @@ const st = {
   sceneId: localStorage.getItem('kozu.scene') || 'snap',
   auto: localStorage.getItem('kozu.auto') !== 'off', // おまかせ(場面を自動で選ぶ)
   autoCand: null, autoShot: localStorage.getItem('kozu.autoshot') === 'on', matchedAt: 0, autoFired: false,
+  raw: null, detAt: 0, vel: { x: 0, y: 0 }, speed: 0, moving: false, lastSubj: null,
+  motionSlow: 0, jitter: 0, following: false,
   motion: 0, shake: false, light: null, lastRes: null, sceneAt: 0, skyCount: 0, warnCount: 0, warnShown: null, fixing: false,
   compId: null,
   detector: null, ready: false,
@@ -73,7 +76,11 @@ async function askMotion() {
     const r = e.rotationRate; if (!r) return;
     const m = Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0);
     st.motion += (m - st.motion) * 0.3;
-    if (st.motion > 20) st.shake = true; else if (st.motion < 10) st.shake = false;
+    st.motionSlow += (m - st.motionSlow) * 0.05;
+    // 細かな揺れ(速い平均とゆっくりの平均の差)。大きく振っていても揺れが小さければ「追いかけている」
+    st.jitter += (Math.abs(st.motion - st.motionSlow) - st.jitter) * 0.2;
+    if (st.motion > 35) st.shake = true; else if (st.motion < 20) st.shake = false;
+    st.following = st.shake && st.jitter < 8;
   });
 }
 
@@ -177,7 +184,7 @@ function useScene(id) {
   const sc = sceneById(id);
   const changed = st.sceneId !== sc.id;
   st.sceneId = sc.id; st.compId = sc.comps[0];
-  if (changed) st.sceneAt = performance.now();
+  if (changed) { st.sceneAt = performance.now(); st.raw = null; st.vel = { x: 0, y: 0 }; st.speed = 0; st.detAt = 0; st.moving = false; }
   for (const b of $('scenes').children) {
     b.setAttribute('aria-pressed', String(st.auto ? b.dataset.id === 'auto' : b.dataset.id === sc.id));
     b.classList.toggle('guess', st.auto && b.dataset.id === sc.id);
@@ -243,7 +250,9 @@ function detect(now) {
   try {
     const needObj = st.auto || ['cat', 'object', 'person', 'snap'].includes(kind);
     const needFace = st.auto || kind === 'person' || kind === 'snap';
-    if (needObj && now - st.tObj >= (kind === 'person' && !st.auto ? LIGHT_OBJ_MS * 2 : LIGHT_OBJ_MS)) { st.objects = det.detectObjects(video); st.tObj = now; }
+    // 猫・物と、動いているときだけ約15回/秒。ほかは約8回/秒(熱と電池を抑える)
+    const objEvery = (kind === 'cat' || kind === 'object' || st.moving) ? LIGHT_OBJ_MS : LIGHT_OBJ_MS * 2;
+    if (needObj && now - st.tObj >= objEvery) { st.objects = det.detectObjects(video); st.tObj = now; }
     if (needFace && now - st.tFace >= (st.auto ? LIGHT_FACE_MS * 2 : LIGHT_FACE_MS)) { st.faces = det.detectFaces(video); st.tFace = now; }
     // 重い判定(0.6秒に1回):地平線と明るさ
     if (now - st.tHeavy >= HEAVY_MS) {
@@ -265,8 +274,26 @@ function detect(now) {
     const kind2 = sceneById(st.sceneId).subject;
     if (['cat', 'object', 'person', 'snap'].includes(kind2)) {
       const found = findSubject(kind2, st.objects, kind2 === 'person' || kind2 === 'snap' ? st.faces : [], st.subject);
-      if (found) { st.subject = smoothSubject(st.subject, found); st.subjectAt = now; }
-      else if (now - st.subjectAt > LOST_MS) st.subject = null;
+      // 主役の位置を決めた判定の時刻(顔なら顔の判定、それ以外は物の判定)
+      const detAt = found ? (found.label === 'face' ? st.tFace : st.tObj) : 0;
+      if (found && detAt !== st.detAt) {
+        // 新しい判定が来たときだけ、動きの速さ(画面の割合/ミリ秒)を測る
+        const prev = st.raw, dt = detAt - (st.detAt || detAt);
+        const same = prev && (prev.label === found.label || (['cat', 'dog'].includes(prev.label) && ['cat', 'dog'].includes(found.label)));
+        const jump = prev ? Math.hypot(found.focus.x - prev.focus.x, found.focus.y - prev.focus.y) : 0;
+        if (same && dt > 0 && dt < 400 && jump < 0.15) {
+          const vx = (found.focus.x - prev.focus.x) / dt, vy = (found.focus.y - prev.focus.y) / dt;
+          st.vel = { x: st.vel.x * 0.65 + vx * 0.35, y: st.vel.y * 0.65 + vy * 0.35 };
+        } else st.vel = { x: 0, y: 0 }; // 入れ替わり・飛び・見失い直後は測り直す
+        st.raw = found; st.detAt = detAt;
+        st.speed = Math.min(1.5, Math.hypot(st.vel.x, st.vel.y) * 1000); // 1秒に画面の何割動くか
+        // 動いている/止まったの切り替えに余裕を持たせる
+        if (st.speed > 0.15) st.moving = true; else if (st.speed < 0.08) st.moving = false;
+        // 速く動いているときは、なめらかさより速さを優先する
+        st.subject = smoothSubject(st.subject, found, st.speed > 0.25 ? 0.85 : 0.5);
+        st.subjectAt = now;
+      } else if (found) { st.subjectAt = now; }
+      else if (now - st.subjectAt > LOST_MS) { st.subject = null; st.raw = null; st.vel = { x: 0, y: 0 }; st.speed = 0; st.moving = false; }
     }
     st.detErrors = 0;
   } catch (e) {
@@ -288,9 +315,21 @@ function loop() {
   const sc = sceneById(st.sceneId);
   const tilt = st.tiltOverride || st.tilt;
   st.memo.matched = st.stab.matched;
+  // 動きを先読みして、判定の遅れ(数十〜百ミリ秒)を埋める
+  // 主役が画面の中で動いているのは、スマホが揺れていないときだけ信じる(手ブレで主役が動いて見えるのを除く)
+  const fresh = st.subject && now - st.detAt < 300;
+  const moving = !!(fresh && st.moving && (!st.shake || st.following));
+  st.memo.moving = moving;
+  const ahead = moving ? Math.min(PREDICT_MAX_MS, now - st.detAt + 50) : 0;
+  // 先読みは主役の幅の半分か画面の1割まで
+  const lim = st.subject ? Math.min(0.1, (st.subject.head || st.subject.box).w / 2) : 0;
+  const cl = (v) => Math.max(-lim, Math.min(lim, v));
+  const subj = ahead ? shiftSubject(st.subject, cl(st.vel.x * ahead), cl(st.vel.y * ahead)) : st.subject;
+  st.lastSubj = subj;
+  st.stab.matchMs = moving ? 100 : 250;
   const res = withQuality(
-    evaluate({ sceneId: st.sceneId, compId: st.compId, subject: st.subject, horizon: st.horizon, tilt, memo: st.memo }),
-    { shake: st.shake });
+    evaluate({ sceneId: st.sceneId, compId: st.compId, subject: subj, horizon: st.horizon, tilt, memo: st.memo }),
+    { shake: st.shake && !st.following }); // 揺れの少ない大きな振り(追いかけ)は手ブレと見なさない
   st.lastRes = res;
   // 傾きだけで判定する場面(建築物)は、判定の部品の準備を待たない
   const usable = st.ready || sc.subject === 'none';
@@ -298,7 +337,8 @@ function loop() {
   if (out.justMatched) { haptic(); chime(); st.matchedAt = now; }
   // 自動撮影:合った状態が0.5秒続いたら1枚撮る。もう一度撮るのは、一度外れてから
   if (!out.matched) st.autoFired = false;
-  else if (st.autoShot && !st.autoFired && res.ok && now - st.matchedAt >= 500 && $('preview').hidden
+  else if (st.autoShot && !st.autoFired && res.ok && now - st.matchedAt >= (moving ? 0 : 200) && $('preview').hidden
+    && (!st.subject || now - st.detAt < 200) && (!st.shake || st.following) // 見えている主役だけを、揺れていないときに撮る
     && (st.subject || res.target) && !st.autoCand && now - st.sceneAt > 1500) {
     // 主役か目標があるときだけ撮る(何もない画面は撮らない)。場面が決まりきらないうちも撮らない
     st.autoFired = true; shoot(true);
@@ -313,14 +353,14 @@ function loop() {
   if ($('warn').textContent !== (st.warnShown || '')) { $('warn').textContent = st.warnShown || ''; $('warn').hidden = !st.warnShown; }
 
   // 表示用の主役は毎フレーム少しずつ追いかける(矢印や枠がなめらかに動く)
-  if (st.subject) {
-    const d = st.disp;
-    st.disp = d && d.label === st.subject.label
-      ? { ...st.subject, box: lerpBox(d.box, st.subject.box, 0.35), head: lerpBox(d.head, st.subject.head, 0.35) }
-      : st.subject;
+  if (subj) {
+    const d = st.disp, k = moving ? 0.6 : 0.35;
+    st.disp = d && d.label === subj.label
+      ? { ...subj, box: lerpBox(d.box, subj.box, k), head: lerpBox(d.head, subj.head, k) }
+      : subj;
     // 注目点は、主役の枠の中での位置を保ったまま一緒に動かす
-    const ref = st.subject.head || st.subject.box, dref = st.disp.head || st.disp.box;
-    const fx = (st.subject.focus.x - ref.x) / (ref.w || 1), fy = (st.subject.focus.y - ref.y) / (ref.h || 1);
+    const ref = subj.head || subj.box, dref = st.disp.head || st.disp.box;
+    const fx = (subj.focus.x - ref.x) / (ref.w || 1), fy = (subj.focus.y - ref.y) / (ref.h || 1);
     st.disp.focus = { x: dref.x + dref.w * fx, y: dref.y + dref.h * fy };
   } else st.disp = null;
 
@@ -349,8 +389,8 @@ async function shoot(auto = false) {
   const tilt = st.tiltOverride || st.tilt, res = st.lastRes, sc = sceneById(st.sceneId);
   const meta = {
     sceneId: sc.id, roll: tilt?.roll ?? null, elev: tilt?.elev ?? null,
-    box: st.subject ? { ...st.subject.box } : null,
-    focus: sc.subject === 'horizon' ? (st.horizon?.conf >= 0.5 ? { x: null, y: st.horizon.y } : null) : (st.subject ? { ...st.subject.focus } : null),
+    box: st.lastSubj ? { ...st.lastSubj.box } : null,
+    focus: sc.subject === 'horizon' ? (st.horizon?.conf >= 0.5 ? { x: null, y: st.horizon.y } : null) : (st.lastSubj ? { ...st.lastSubj.focus } : null),
     target: res?.target ? (res.target.type === 'line' ? { x: null, y: res.target.y } : { x: res.target.x, y: res.target.y }) : null,
   };
   try {

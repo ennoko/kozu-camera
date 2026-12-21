@@ -138,6 +138,13 @@ export function findSubject(kind, objects, faces, prev) {
   return { box, head: null, focus: center(box), label: t.label };
 }
 
+/** 箱をずらす(動きの予測に使う) */
+export function shiftSubject(s, dx, dy) {
+  if (!s || (!dx && !dy)) return s;
+  const sh = (b) => (b ? { ...b, x: b.x + dx, y: b.y + dy } : b);
+  return { ...s, box: sh(s.box), head: sh(s.head), focus: { x: s.focus.x + dx, y: s.focus.y + dy } };
+}
+
 /** 主役の箱をなめらかにする(ちらつき防止) */
 export function smoothSubject(prev, next, a = 0.5) {
   if (!prev || !next || prev.label !== next.label) return next;

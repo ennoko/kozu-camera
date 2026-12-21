@@ -1,5 +1,5 @@
 // 一度開いたら、次からは保存した部品で素早く開く(判定の部品も端末の中に置く)
-const CACHE = 'kozu-v6'; // 部品を更新したら数字を上げる
+const CACHE = 'kozu-v7'; // 部品を更新したら数字を上げる
 const ASSETS = [
   './', 'index.html', 'css/style.css', 'manifest.webmanifest',
   'js/app.js', 'js/data.js', 'js/guide.js', 'js/detector.js', 'js/overlay.js', 'js/feedback.js', 'js/crop.js',
